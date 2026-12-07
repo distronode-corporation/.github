@@ -125,6 +125,27 @@ where it is published (a build provenance attestation checked with `gh attestati
 npm provenance, or the platform's own code signing), and the repository's documentation is
 where that is described.
 
+### Crediting contributors
+
+Everyone whose work is in a release is credited in it, in the way GitHub itself shows:
+
+- **Release notes name the change, its pull request and its author:** "Fix the sweep's peer
+  update by @user in #123". Mentioning the author's account in the notes is what lists them
+  under the release's Contributors. Where a repository has `.github/release.yml`, the notes start
+  from GitHub's generated notes and are edited on top of them.
+- **A "New Contributors" section** names each person whose first contribution is in the
+  release: "@user made their first contribution in #123".
+- **Authorship is kept.** A contributor's commits land with them as the author. When a
+  maintainer finishes, fixes or rebases a contributor's work, that commit carries a
+  `Co-authored-by:` trailer with the contributor's name and the email from their own commits
+  (usually their GitHub no-reply address), so the work counts as theirs on GitHub.
+- **The CHANGELOG credits the same people** in the entry for the release.
+- **The pull request gets a thank-you** when it merges, and a link to the release once it is
+  published.
+
+Only real accounts are mentioned; bots are named without the `@`. Vulnerability reporters are
+credited as [Vulnerability response](#vulnerability-response) describes.
+
 ## Continuity
 
 No project here depends on one person's account. The `distronode-corporation` GitHub
