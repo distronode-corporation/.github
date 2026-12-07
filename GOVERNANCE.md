@@ -49,6 +49,13 @@ the same conditions before a pull request can merge:
 
 The only bypass of these rules is held by the approvers, the same people who approve.
 
+Before a code owner is asked to approve, the latest commit is also read by at least one
+automated AI code reviewer (cubic or CodeRabbit), and every finding it raises is fixed or
+answered in its thread. If neither can read it yet, the pull request waits until one does. One
+such review is enough: a pull request does not wait for a second reviewer that is rate-limited
+or does not cover its target branch, and findings that arrive later are handled in a follow-up
+commit.
+
 What makes a pull request acceptable is in the repository's CONTRIBUTING.md: its coding
 style and the tools that enforce it, its test and coverage rules, and how to run what CI runs.
 Two rules hold everywhere:
@@ -124,6 +131,29 @@ gets a new patch version. What a release is signed with, and how to verify it, d
 where it is published (a build provenance attestation checked with `gh attestation verify`,
 npm provenance, or the platform's own code signing), and the repository's documentation is
 where that is described.
+
+### Crediting contributors
+
+Everyone whose work is in a release is credited in it, in the way GitHub itself shows:
+
+- **Release notes name the change, its pull request and everyone who contributed to it:**
+  "Fix the sweep's peer update by @user in #123", adding any co-author ("with @other").
+  Mentioning each account in the notes is what lists them under the release's Contributors. Where a repository has `.github/release.yml`, the notes start
+  from GitHub's generated notes and are edited on top of them.
+- **A "New Contributors" section** names each person whose first contribution is in the
+  release: "@user made their first contribution in #123".
+- **Authorship is kept.** A rebase merge lands a contributor's commits with them as the
+  author. A squash merge makes one new commit, so its message carries a `Co-authored-by:`
+  trailer for each contributor, and so does any maintainer commit that finishes or fixes their
+  work. The trailer uses an email linked to their GitHub account, which is what makes GitHub
+  count the work as theirs: their GitHub no-reply address (`ID+login@users.noreply.github.com`),
+  or another address they confirm is on their account.
+- **The CHANGELOG credits the same people** in the entry for the release.
+- **The pull request gets a thank-you** when it merges, and a link to the release once it is
+  published.
+
+Only real accounts are mentioned; bots are named without the `@`. Vulnerability reporters are
+credited as [Vulnerability response](#vulnerability-response) describes.
 
 ## Continuity
 
