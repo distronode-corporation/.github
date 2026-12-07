@@ -49,6 +49,12 @@ the same conditions before a pull request can merge:
 
 The only bypass of these rules is held by the approvers, the same people who approve.
 
+Before a code owner is asked to approve, the latest commit is also read by at least one
+automated AI code reviewer (cubic or CodeRabbit, whichever the repository runs and is
+available), and every finding it raises is fixed or answered in its thread. One such review
+is enough: a pull request does not wait for a second reviewer that is rate-limited or does not
+cover its target branch, and findings that arrive later are handled in a follow-up commit.
+
 What makes a pull request acceptable is in the repository's CONTRIBUTING.md: its coding
 style and the tools that enforce it, its test and coverage rules, and how to run what CI runs.
 Two rules hold everywhere:
