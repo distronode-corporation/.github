@@ -1,0 +1,123 @@
+# Queue watcher
+
+A scheduled job (`.github/workflows/queue-watcher.yml`, every 5 minutes) that looks after
+pull requests the merge queue removed for reasons that were not their own fault. It runs
+here, in the organization's `.github` repository, for the repositories listed in
+`repos.txt`, each of which has an active `merge_queue` rule on its default branch. No
+repository needs a caller workflow.
+
+The App token is scoped to exactly the repositories in `repos.txt` (and the App must be
+installed on each of them, or the token cannot be minted). To cover a new repository, add
+its name there in the same pull request that turns its merge queue on. The weekly
+self-check compares the list with the organization's public repositories that have a
+merge queue rule and reports any difference.
+
+## Hard limits
+
+The watcher, in this version and every later one:
+
+- never approves a pull request;
+- never merges one (it only puts an already approved pull request back in the queue, and
+  the queue merges it under the repository's own rules);
+- never pushes, and never edits code, files or branches;
+- never reads, writes or prints a secret other than using its own App key to get a token.
+
+Its only writes are: a comment, adding or removing one of its own labels, and putting a
+pull request in the merge queue (`Actions` in `queue_watcher.py` is the complete list).
+
+## What it does (module `requeue`)
+
+For each open pull request whose latest removal from the queue is newer than its latest
+add:
+
+| Removal | What the watcher does |
+| --- | --- |
+| `checks_timed_out` | Re-queue once per head commit, if approved after the last push |
+| `failed_checks`, and every check that had failed by the removal was a GitHub Actions job cancelled before any runner ran a step of it (capacity) | Same as a timeout |
+| `failed_checks`, anything else | Label `queue-failed`, and one comment listing the failed checks with links to their logs |
+| A second timeout or capacity removal at a commit it already re-queued | No re-queue; the same one-time notice as a real failure |
+| Approval missing or older than the last push | Label `needs-reapproval` and one comment; the next run re-queues once a code owner approves |
+| `manual`, `merged`, a merge conflict, anything else | Nothing |
+| Already back in the queue, or a draft | Nothing |
+
+Details, all in `requeue.py`:
+
+- **One action per head commit.** The watcher records each action in a hidden marker in
+  its own comment, `<!-- queue-watcher:requeued sha=... -->` (also `failed`,
+  `reapproval`). Only the App's own comments count. A new push starts over.
+- **When the head was pushed.** Not from the review's `commit` field: after a force-push
+  the API can report an older approval against the new head. The push time is the latest
+  of the head commit's committer date, any force-push event that produced this head, and
+  the earliest check suite on the commit. With neither of the last two the push time is
+  unknown and no approval counts.
+- **Who can approve.** Users named in the base branch's CODEOWNERS. A team entry cannot be
+  expanded with the App's permissions, so a team member's approval does not count. With
+  no CODEOWNERS user entry, anyone with write access counts. Never the author, never a bot.
+- **What failed.** The entry's last merge group: its GitHub Actions jobs (with their
+  steps) and any other app's check runs, counting only what completed by the time of the
+  removal. Jobs still running then were cancelled by the removal and do not count. A
+  required commit status is not visible with the App's permissions, so a removal with no
+  failed check run gets the real-failure notice, never a re-queue.
+- **Re-queue safety.** The mutation carries the head commit it checked
+  (`expectedHeadOid`), so GitHub refuses it if a push landed in between.
+
+## Switches
+
+| Name (repository variable or input) | Effect |
+| --- | --- |
+| `QUEUE_WATCHER_CLIENT_ID` (variable) | The App's client ID. The job does not run until it is set. |
+| `QUEUE_WATCHER_PRIVATE_KEY` (Actions secret) | The App's private key. |
+| `QUEUE_WATCHER_DRY_RUN` (variable) | `all`, or comma-separated modules, that only log what they would do |
+| `dry_run` (workflow_dispatch input, on by default) | The whole run only logs |
+| `QUEUE_WATCHER_MODULES` (variable) | Comma-separated modules to run; default `requeue` |
+
+## Adding a module
+
+A module is a class with a `name` and a `run(api, repo, act, bot, out)` method, added to
+`_registry()` in `queue_watcher.py`. The runner reads each repository's open pull requests
+once and hands them to every enabled module, each with its own `Actions` object and its
+own dry-run switch. A module that needs a new kind of write adds it to `Actions` (so the
+dry-run log covers it) and lists the App permission it needs here.
+
+## Is it still running?
+
+`.github/workflows/queue-watcher-selfcheck.yml` runs weekly. It opens an issue (or
+comments on the open one) and fails when the watcher workflow is not active, has no
+successful scheduled run in the last hour, or `repos.txt` has drifted from the
+organization's merge-queue repositories; it closes the issue when all is well again.
+
+Its blind spot: GitHub disables every schedule of a public repository after 60 days
+without activity, the self-check's own schedule included, and a disabled workflow cannot
+report itself. To cover that, a scheduled workflow in another, busier repository can run
+the same age check against this repository's watcher. This repository is public, so the
+read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
+
+```yaml
+      - name: The organization's queue watcher ran in the last hour
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          wf="repos/$OWNER/.github/actions/workflows/queue-watcher.yml"
+          state=$(gh api "$wf" --jq .state)
+          last=$(gh api "$wf/runs?status=success&event=schedule&per_page=1" --jq '.workflow_runs[0].updated_at // ""')
+          age=$(( ($(date +%s) - $(date -d "${last:-1970-01-01T00:00:00Z}" +%s)) / 60 ))
+          echo "queue watcher: $state, last success $age minutes ago"
+          if [ "$state" != active ] || [ "$age" -gt 60 ]; then
+            echo "::error::The queue watcher is $state; last successful run $age minutes ago."
+            exit 1
+          fi
+```
+
+Re-enabling a disabled workflow through the API needs `Actions: write`, which this App
+does not have. Until it does, a disabled watcher is re-enabled from the Actions tab.
+
+## Tests
+
+```sh
+python3 -I -B -m unittest discover -v -s .github/queue-watcher -t .github/queue-watcher
+```
+
+The fixtures in `fixtures/` follow the shapes of real API responses (merge-group runs,
+their jobs with and without a runner, check runs, the pull request and its timeline).

@@ -1,0 +1,514 @@
+"""Unit tests for the queue watcher, against a fake GitHub API fed from fixtures/."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import queue_watcher as qw  # noqa: E402
+import requeue as rq  # noqa: E402
+import selfcheck as sc  # noqa: E402
+
+REPO = "octo/app"
+BOT = "queue-watcher[bot]"
+HEAD = "1" * 40
+GROUP = "2" * 40
+
+
+def fixture(name: str) -> Any:
+    return json.loads((HERE / "fixtures" / f"{name}.json").read_text())
+
+
+def b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+class Fake:
+    """A GitHub API in memory. GET answers come from `routes` (longest matching path
+    prefix wins); a missing route is a 404. Every write is recorded."""
+
+    def __init__(self) -> None:
+        self.prs = [fixture("pr_node")]
+        self.detail = fixture("detail_node")
+        self.routes: dict[str, Any] = {
+            "/installation/repositories": {"repositories": [
+                {"full_name": REPO, "default_branch": "main"},
+                {"full_name": "octo/plain", "default_branch": "main"},
+                {"full_name": "octo/old", "default_branch": "main", "archived": True},
+            ]},
+            f"/repos/{REPO}/rules/branches/main": [{"type": "pull_request"}, {"type": "merge_queue", "parameters": {}}],
+            "/repos/octo/plain/rules/branches/main": [{"type": "pull_request"}],
+            f"/repos/{REPO}/contents/.github/CODEOWNERS": {"content": b64("# owners\n* @owner @octo/team\n")},
+            f"/repos/{REPO}/issues/7/comments": [],
+            f"/repos/{REPO}/actions/runs?event=merge_group": fixture("merge_group_runs"),
+            f"/repos/{REPO}/actions/runs/900/jobs": fixture("jobs_capacity"),
+            # The entry's earlier, rebuilt group: its jobs were cancelled mid-run.
+            f"/repos/{REPO}/actions/runs/800/jobs": fixture("jobs_real_failure"),
+            f"/repos/{REPO}/commits/{GROUP}/check-runs": fixture("check_runs"),
+        }
+        self.gets: list[str] = []
+        self.posts: list[tuple[str, dict[str, Any]]] = []
+        self.deletes: list[str] = []
+        self.mutations: list[dict[str, Any]] = []
+        self.enqueue_error: str | None = None
+
+    # The Api protocol
+    def get(self, path: str) -> Any:
+        self.gets.append(path)
+        for key in sorted(self.routes, key=len, reverse=True):
+            if path == key or path.startswith(key + "?") or ("?" in key and path.startswith(key + "&")):
+                return copy.deepcopy(self.routes[key])
+        raise qw.ApiError(f"GET {path.split('?')[0]}: HTTP 404")
+
+    def post(self, path: str, body: dict[str, Any]) -> Any:
+        self.posts.append((path, body))
+        return {}
+
+    def delete(self, path: str) -> Any:
+        self.deletes.append(path)
+        return None
+
+    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        if query is qw.OPEN_PRS_QUERY:
+            return {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                                                    "nodes": copy.deepcopy(self.prs)}}}
+        if query is rq.DETAIL_QUERY:
+            return {"node": copy.deepcopy(self.detail)}
+        if query is qw.ENQUEUE_MUTATION:
+            if self.enqueue_error:
+                raise qw.ApiError(self.enqueue_error)
+            self.mutations.append(variables)
+            return {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+        raise AssertionError("unexpected query")
+
+    # Helpers for the tests
+    def set_reason(self, reason: str) -> None:
+        self.prs[0]["timelineItems"]["nodes"][-1]["reason"] = reason
+
+    def comments(self) -> list[str]:
+        return [b["body"] for p, b in self.posts if p.endswith("/comments")]
+
+    def labels(self) -> list[str]:
+        return [lab for p, b in self.posts if p.endswith("/labels") and "labels" in b for lab in b["labels"]]
+
+    def my_comment(self, body: str, login: str = BOT) -> None:
+        self.routes[f"/repos/{REPO}/issues/7/comments"].append({"user": {"login": login}, "body": body})
+
+
+def run(fake: Fake, dry: bool = False) -> tuple[int, list[str], list[str]]:
+    out: list[str] = []
+    cfg = qw.Config(modules=["requeue"], dry_run={"requeue"} if dry else set())
+    status, log = qw.run(fake, cfg, BOT, out=out.append)
+    return status, log, out
+
+
+class RequeueCases(unittest.TestCase):
+    def test_timeout_is_requeued_once_with_a_marker(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        status, _, _ = run(f)
+        self.assertEqual(status, 0)
+        self.assertEqual(f.mutations, [{"id": "PR_kwDOA", "head": HEAD}])
+        self.assertEqual(len(f.comments()), 1)
+        self.assertIn(rq.marker("requeued", HEAD), f.comments()[0])
+        self.assertIn("approved by @owner", f.comments()[0])
+        self.assertEqual(f.labels(), [])
+        # A timeout needs no look at the checks.
+        self.assertFalse(any("/actions/runs" in g for g in f.gets))
+
+    def test_capacity_is_requeued(self) -> None:
+        f = Fake()  # failed_checks; the only job failed before the removal had no runner
+        status, _, _ = run(f)
+        self.assertEqual(status, 0)
+        self.assertEqual(len(f.mutations), 1)
+        self.assertIn("capacity", f.comments()[0])
+        # Only the entry's newest group, and only this pull request's runs, were read.
+        self.assertTrue(any("/actions/runs/900/jobs" in g for g in f.gets))
+        self.assertFalse(any("/actions/runs/800/jobs" in g or "/actions/runs/700/jobs" in g for g in f.gets))
+
+    def test_real_failure_gets_label_and_one_comment_with_links(self) -> None:
+        f = Fake()
+        f.routes[f"/repos/{REPO}/actions/runs/900/jobs"] = fixture("jobs_real_failure")
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertEqual(f.labels(), ["queue-failed"])
+        (body,) = f.comments()
+        self.assertIn(rq.marker("failed", HEAD), body)
+        self.assertIn("[app (iPhone)](https://github.com/octo/app/actions/runs/900/job/202)", body)
+        self.assertNotIn("app (iPad)", body)  # a capacity cancel beside a real failure is not listed
+        self.assertIn((f"/repos/{REPO}/labels", {"name": "queue-failed", "color": "d73a4a",
+                                                 "description": rq.LABEL_FAILED[2]}), f.posts)
+
+    def test_failure_of_a_check_from_another_app_is_real(self) -> None:
+        f = Fake()
+        runs = fixture("check_runs")
+        runs["check_runs"][1]["conclusion"] = "failure"
+        f.routes[f"/repos/{REPO}/commits/{GROUP}/check-runs"] = runs
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertIn("[external scan](https://ci.example/555)", f.comments()[0])
+
+    def test_a_run_that_failed_to_start_is_real(self) -> None:
+        f = Fake()
+        f.routes[f"/repos/{REPO}/actions/runs/900/jobs"] = {"jobs": []}
+        status, _, _ = run(f)
+        self.assertEqual((status, f.mutations), (0, []))
+        self.assertIn("[CI](https://github.com/octo/app/actions/runs/900)", f.comments()[0])
+
+    def test_no_run_found_is_a_notice_not_a_requeue(self) -> None:
+        f = Fake()
+        f.routes[f"/repos/{REPO}/actions/runs?event=merge_group"] = {"workflow_runs": []}
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertIn("No merge-queue workflow run was found", f.comments()[0])
+
+    def test_approval_before_the_head_push_needs_reapproval(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        # Approved 14:00; the head was force-pushed 15:00:03. The review's commit field is
+        # not read at all: GitHub reported exactly this old approval against the new head.
+        f.detail["reviews"]["nodes"][1]["submittedAt"] = "2026-12-08T14:00:00Z"
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertEqual(f.labels(), ["needs-reapproval"])
+        (body,) = f.comments()
+        self.assertIn(rq.marker("reapproval", HEAD), body)
+
+    def test_approval_between_commit_date_and_push_does_not_count(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["timelineItems"]["nodes"] = []  # a plain push: the check suite dates it
+        f.detail["reviews"]["nodes"][1]["submittedAt"] = "2026-12-08T15:00:04Z"  # after commit, before suite
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertEqual(f.labels(), ["needs-reapproval"])
+
+    def test_unknown_push_time_needs_reapproval(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["timelineItems"]["nodes"] = []
+        f.detail["commits"]["nodes"][0]["commit"]["checkSuites"]["nodes"] = []
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertIn("could not be established", f.comments()[0])
+
+    def test_reapproval_after_the_notice_requeues_and_clears_the_label(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("reapproval", HEAD) + "\nheld")
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+        self.assertEqual(f.deletes, [f"/repos/{REPO}/issues/7/labels/needs-reapproval"])
+
+    def test_reapproval_notice_is_posted_once(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["reviews"]["nodes"][1]["submittedAt"] = "2026-12-08T14:00:00Z"
+        f.my_comment(rq.marker("reapproval", HEAD))
+        run(f)
+        self.assertEqual(f.posts, [])
+
+    def test_non_owner_author_and_bot_approvals_do_not_count(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["reviews"]["nodes"] = [
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "someone"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "contributor"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "helper[bot]"}},
+        ]
+        run(f)
+        self.assertEqual(f.mutations, [])
+
+    def test_owner_approval_later_dismissed_does_not_count(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["reviews"]["nodes"].append(
+            {"state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner"}})
+        run(f)
+        self.assertEqual(f.mutations, [])
+
+    def test_without_codeowners_write_access_counts(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        del f.routes[f"/repos/{REPO}/contents/.github/CODEOWNERS"]
+        f.routes[f"/repos/{REPO}/collaborators/owner/permission"] = {"permission": "write", "role_name": "write"}
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+        f2 = Fake()
+        f2.set_reason("checks_timed_out")
+        del f2.routes[f"/repos/{REPO}/contents/.github/CODEOWNERS"]
+        f2.routes[f"/repos/{REPO}/collaborators/owner/permission"] = {"permission": "read", "role_name": "triage"}
+        run(f2)
+        self.assertEqual(f2.mutations, [])
+
+    def test_second_timeout_at_the_same_sha_is_not_requeued(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", HEAD) + "\nRe-queued once")
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertEqual(f.labels(), ["queue-failed"])
+        (body,) = f.comments()
+        self.assertIn(rq.marker("failed", HEAD), body)
+        self.assertIn("already re-queued it once", body)
+
+    def test_second_capacity_removal_at_the_same_sha_is_not_requeued(self) -> None:
+        f = Fake()
+        f.my_comment(rq.marker("requeued", HEAD))
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertIn("capacity", f.comments()[0])
+
+    def test_a_new_head_gets_its_own_requeue(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", "9" * 40))
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+
+    def test_already_in_queue_is_a_no_op(self) -> None:
+        f = Fake()
+        f.prs[0]["isInMergeQueue"] = True
+        status, log, out = run(f)
+        self.assertEqual((status, log, f.posts, f.mutations), (0, [], [], []))
+        self.assertTrue(any("in the queue already" in line for line in out))
+
+    def test_re_added_after_the_removal_is_a_no_op(self) -> None:
+        f = Fake()
+        f.prs[0]["timelineItems"]["nodes"].append({"__typename": "AddedToMergeQueueEvent", "createdAt": "2026-12-08T16:00:00Z"})
+        run(f)
+        self.assertEqual((f.posts, f.mutations), ([], []))
+
+    def test_other_reasons_and_drafts_are_ignored(self) -> None:
+        for reason in ("manual", "merged", "merge_conflict"):
+            f = Fake()
+            f.set_reason(reason)
+            run(f)
+            self.assertEqual((f.posts, f.mutations), ([], []), reason)
+        f = Fake()
+        f.prs[0]["isDraft"] = True
+        run(f)
+        self.assertEqual((f.posts, f.mutations), ([], []))
+
+    def test_failure_comment_is_deduplicated_per_sha(self) -> None:
+        f = Fake()
+        f.routes[f"/repos/{REPO}/actions/runs/900/jobs"] = fixture("jobs_real_failure")
+        f.my_comment(rq.marker("failed", HEAD))
+        run(f)
+        self.assertEqual((f.posts, f.mutations), ([], []))
+        self.assertFalse(any("/actions/" in g for g in f.gets))  # nothing more is read
+
+    def test_a_marker_from_someone_else_does_not_count(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", HEAD), login="mallory")
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+
+    def test_pushed_after_the_removal_is_left_alone(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["timelineItems"]["nodes"][1]["createdAt"] = "2026-12-08T16:00:00Z"
+        run(f)
+        self.assertEqual((f.posts, f.mutations), ([], []))
+
+    def test_head_moved_while_read_is_left_alone(self) -> None:
+        f = Fake()
+        f.detail["headRefOid"] = "8" * 40
+        run(f)
+        self.assertEqual((f.posts, f.mutations), ([], []))
+
+    def test_dry_run_logs_every_action_and_writes_nothing(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        status, log, _ = run(f, dry=True)
+        self.assertEqual((status, f.posts, f.mutations, f.deletes), (0, [], [], []))
+        self.assertTrue(any("[dry-run] would re-enqueue octo/app#7" in line for line in log))
+        self.assertTrue(any("[dry-run] would comment" in line for line in log))
+
+    def test_refused_enqueue_fails_the_run_and_posts_no_marker(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.enqueue_error = "POST /graphql: FORBIDDEN: Resource not accessible by integration"
+        status, _, out = run(f)
+        self.assertEqual(status, 1)
+        self.assertEqual(f.comments(), [])
+        self.assertTrue(any("FORBIDDEN" in line for line in out))
+
+
+class Discovery(unittest.TestCase):
+    def test_only_repositories_with_a_merge_queue_rule(self) -> None:
+        f = Fake()
+        f.routes["/installation/repositories"]["repositories"].append({"full_name": "octo/gone", "default_branch": "main"})
+        out: list[str] = []
+        self.assertEqual(qw.queue_repos(f, out.append), [(REPO, "main")])
+        self.assertTrue(any("octo/gone" in line for line in out))  # 404 on rules: skipped, said
+        self.assertFalse(any("octo/old" in g for g in f.gets))  # archived: never read
+
+    def test_a_listed_repository_without_a_queue_is_warned_about(self) -> None:
+        out: list[str] = []
+        qw.queue_repos(Fake(), out.append, expected=["app", "plain"])
+        self.assertEqual([line for line in out if "plain" in line][0][:9], "::warning")
+        self.assertFalse(any(" app " in line for line in out))
+
+    def test_repos_txt_is_a_sorted_list_of_names(self) -> None:
+        names = qw.load_repo_list()
+        self.assertEqual(names, sorted(set(names)))
+        for name in names:
+            self.assertRegex(name, r"^[A-Za-z0-9._-]+$")
+        self.assertIn(".github", names)
+
+    def test_listing_failure_fails_the_run(self) -> None:
+        f = Fake()
+        del f.routes["/installation/repositories"]
+        status, _, _ = run(f)
+        self.assertEqual(status, 1)
+
+    def test_one_repository_failing_does_not_stop_the_rest(self) -> None:
+        f = Fake()
+        f.routes["/repos/octo/plain/rules/branches/main"] = [{"type": "merge_queue"}]
+        calls = {"n": 0}
+        real = f.graphql
+
+        def flaky(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+            if query is qw.OPEN_PRS_QUERY:
+                calls["n"] += 1
+                if variables["name"] == "app":
+                    raise qw.ApiError("POST /graphql: HTTP 502")
+            return real(query, variables)
+
+        f.graphql = flaky  # type: ignore[method-assign]
+        status, _, _ = run(f)
+        self.assertEqual((status, calls["n"]), (1, 2))
+
+
+class Config(unittest.TestCase):
+    def test_defaults_and_switches(self) -> None:
+        self.assertEqual(qw.Config.from_env({}), qw.Config(["requeue"], set()))
+        self.assertEqual(qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": "all"}).dry_run, {"requeue"})
+        self.assertEqual(qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": "true"}).dry_run, {"requeue"})
+        self.assertEqual(qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": "requeue"}).dry_run, {"requeue"})
+        self.assertEqual(qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": "false"}).dry_run, set())
+        with self.assertRaises(ValueError):
+            qw.Config.from_env({"QUEUE_WATCHER_MODULES": "requeue,nope"})
+        with self.assertRaises(ValueError):
+            qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": "nope"})
+
+
+class SelfCheck(unittest.TestCase):
+    NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    WF = "/repos/octo/.github/actions/workflows/queue-watcher.yml"
+
+    def fake(self, state: str = "active", finished: str | None = "2026-12-08T11:40:00Z",
+             issues: list[dict[str, Any]] | None = None) -> Any:
+        class F:
+            def __init__(s) -> None:
+                s.posts: list[tuple[str, dict[str, Any]]] = []
+                s.patches: list[tuple[str, dict[str, Any]]] = []
+
+            def get(s, path: str) -> Any:
+                if path.startswith("/orgs/octo/repos"):
+                    return [{"name": n, "full_name": f"octo/{n}", "default_branch": "main"}
+                            for n in ("a", "b", "c")] + [{"name": "z", "full_name": "octo/z", "archived": True}]
+                if "/rules/branches/" in path:
+                    return [{"type": "merge_queue"}] if path.split("/")[3] in ("a", "b") else []
+                if path.startswith(self.WF + "/runs"):
+                    runs = [{"updated_at": finished, "created_at": finished, "html_url": "https://x/1"}] if finished else []
+                    return {"workflow_runs": runs}
+                if path == self.WF:
+                    return {"state": state}
+                return issues or []
+
+            def post(s, path: str, body: dict[str, Any]) -> Any:
+                s.posts.append((path, body))
+
+            def patch(s, path: str, body: dict[str, Any]) -> Any:
+                s.patches.append((path, body))
+
+        return F()
+
+    def go(self, f: Any, listed: list[str] | None = None) -> int:
+        return sc.run(f, "octo/.github", "queue-watcher.yml", 60, self.NOW, out=lambda _: None, listed=listed)
+
+    def test_list_matches_the_organization(self) -> None:
+        f = self.fake()
+        self.assertEqual(self.go(f, listed=["a", "b"]), 0)
+
+    def test_list_drift_is_reported(self) -> None:
+        f = self.fake()
+        self.assertEqual(self.go(f, listed=["b", "c"]), 1)
+        body = f.posts[0][1]["body"]
+        self.assertIn("Not in repos.txt, but has a merge queue: a.", body)
+        self.assertIn("In repos.txt, but has no merge queue (or is not public): c.", body)
+
+    def test_drift_and_a_stale_watcher_are_both_reported(self) -> None:
+        f = self.fake(finished="2026-12-08T09:00:00Z")
+        self.assertEqual(self.go(f, listed=["a"]), 1)
+        body = f.posts[0][1]["body"]
+        self.assertIn("180 minutes ago", body)
+        self.assertIn("has a merge queue: b", body)
+
+    def test_healthy(self) -> None:
+        f = self.fake()
+        self.assertEqual(self.go(f), 0)
+        self.assertEqual(f.posts, [])
+
+    def test_stale_opens_an_issue(self) -> None:
+        f = self.fake(finished="2026-12-08T09:00:00Z")
+        self.assertEqual(self.go(f), 1)
+        ((path, body),) = f.posts
+        self.assertEqual(path, "/repos/octo/.github/issues")
+        self.assertIn("180 minutes ago", body["body"])
+
+    def test_disabled_comments_on_the_open_issue(self) -> None:
+        f = self.fake(state="disabled_inactivity", issues=[{"number": 5, "body": sc.MARK}])
+        self.assertEqual(self.go(f), 1)
+        self.assertEqual(f.posts[0][0], "/repos/octo/.github/issues/5/comments")
+
+    def test_no_successful_run(self) -> None:
+        self.assertEqual(self.go(self.fake(finished=None)), 1)
+
+    def test_recovery_closes_the_issue(self) -> None:
+        f = self.fake(issues=[{"number": 5, "body": sc.MARK}, {"number": 6, "body": sc.MARK, "pull_request": {}}])
+        self.assertEqual(self.go(f), 0)
+        self.assertEqual(f.patches, [("/repos/octo/.github/issues/5", {"state": "closed", "state_reason": "completed"})])
+
+    def test_api_error_fails(self) -> None:
+        f = self.fake()
+
+        def boom(path: str) -> Any:
+            raise qw.ApiError("GET x: HTTP 500")
+
+        f.get = boom
+        self.assertEqual(self.go(f), 1)
+
+
+WORKFLOW = HERE.parent / "workflows" / "queue-watcher.yml"
+
+
+# The watcher's own self-test step checks out this directory alone; CI has the whole tree.
+@unittest.skipUnless(WORKFLOW.exists(), "the workflow is not checked out")
+class Workflow(unittest.TestCase):
+    """The workflow keeps the token minimal and pins its actions."""
+
+    def test_pins_and_permissions(self) -> None:
+        text = WORKFLOW.read_text()
+        self.assertIn("permissions: {}", text)
+        for line in text.splitlines():
+            if "uses:" in line:
+                self.assertRegex(line, r"@[0-9a-f]{40} # v\d")
+        self.assertNotIn("secrets: inherit", text)
+        self.assertIn("cron: '*/5 * * * *'", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

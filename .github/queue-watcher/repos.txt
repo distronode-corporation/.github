@@ -1,0 +1,19 @@
+# The repositories the queue watcher covers: one name per line, in this organization.
+# The App token is scoped to exactly these. Each one must have an active merge_queue
+# rule on its default branch; the weekly self-check compares this list with the
+# organization's public repositories that have one and reports any difference.
+.github
+district-android
+district-assurance
+district-core-rust
+district-core-swift
+district-ios
+district-linux
+district-macos
+district-social
+district-windows
+homebrew-tap
+mcp-frontdesk
+mcp-patchbay
+updates
+worldinmotion

@@ -1,0 +1,130 @@
+{
+  "total_count": 3,
+  "jobs": [
+    {
+      "id": 201,
+      "run_id": 900,
+      "name": "verify (Linux)",
+      "status": "completed",
+      "conclusion": "success",
+      "runner_id": 1000097418,
+      "runner_name": "GitHub Actions 1000097418",
+      "created_at": "2026-12-08T15:25:39Z",
+      "started_at": "2026-12-08T15:25:39Z",
+      "completed_at": "2026-12-08T15:30:00Z",
+      "html_url": "https://github.com/octo/app/actions/runs/900/job/201",
+      "check_run_url": "https://api.github.com/repos/octo/app/check-runs/201",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        }
+      ]
+    },
+    {
+      "id": 202,
+      "run_id": 900,
+      "name": "app (iPhone)",
+      "status": "completed",
+      "conclusion": "failure",
+      "runner_id": 1000097424,
+      "runner_name": "GitHub Actions 1000097424",
+      "created_at": "2026-12-08T15:25:39Z",
+      "started_at": "2026-12-08T15:25:39Z",
+      "completed_at": "2026-12-08T15:39:00Z",
+      "html_url": "https://github.com/octo/app/actions/runs/900/job/202",
+      "check_run_url": "https://api.github.com/repos/octo/app/check-runs/202",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1
+        },
+        {
+          "name": "Build",
+          "status": "completed",
+          "conclusion": "failure",
+          "number": 2
+        }
+      ]
+    },
+    {
+      "id": 203,
+      "run_id": 900,
+      "name": "app (iPad)",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "runner_id": 0,
+      "runner_name": "",
+      "created_at": "2026-12-08T15:25:39Z",
+      "started_at": "2026-12-08T15:25:39Z",
+      "completed_at": "2026-12-08T15:40:39Z",
+      "html_url": "https://github.com/octo/app/actions/runs/900/job/203",
+      "check_run_url": "https://api.github.com/repos/octo/app/check-runs/203",
+      "steps": []
+    }
+  ]
+}

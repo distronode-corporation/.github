@@ -9,11 +9,13 @@ name: Check
 #   (`.github/public-hygiene/`), which every public repository calls.
 # - `review-threads-tests`: the unit tests of the shared review threads check
 #   (`.github/review-threads/`), which every repository calls.
+# - `queue-watcher-tests`: the unit tests of the merge queue watcher
+#   (`.github/queue-watcher/`).
 # - `caller-pin-current`: this repository's own caller pins the newest v* release tag on
 #   the base branch (on a pull request), or the checker in this tree (on main).
 #
 # The first three are required checks in the default branch's ruleset, so a pull request
-# cannot merge until they pass. The other two are not (yet) required.
+# cannot merge until they pass. The others are not (yet) required.
 on:
   push:
     branches: [main]
@@ -174,3 +176,15 @@ jobs:
 
       - name: Unit tests
         run: python3 -I -B -m unittest discover -v -s .github/review-threads -t .github/review-threads
+
+  queue-watcher-tests:
+    name: queue-watcher-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Unit tests
+        run: python3 -I -B -m unittest discover -v -s .github/queue-watcher -t .github/queue-watcher

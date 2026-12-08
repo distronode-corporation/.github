@@ -1,0 +1,25 @@
+{
+  "total_count": 2,
+  "check_runs": [
+    {
+      "id": 102,
+      "name": "app (iPad)",
+      "conclusion": "cancelled",
+      "completed_at": "2026-12-08T15:40:39Z",
+      "app": {
+        "slug": "github-actions"
+      },
+      "details_url": "https://github.com/octo/app/actions/runs/900/job/102"
+    },
+    {
+      "id": 555,
+      "name": "external scan",
+      "conclusion": "success",
+      "completed_at": "2026-12-08T15:30:00Z",
+      "app": {
+        "slug": "some-ci"
+      },
+      "details_url": "https://ci.example/555"
+    }
+  ]
+}
