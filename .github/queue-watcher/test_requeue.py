@@ -71,7 +71,7 @@ class Fake:
 
     def post(self, path: str, body: dict[str, Any]) -> Any:
         self.posts.append((path, body))
-        return {}
+        return {"id": 1000 + len(self.posts)}
 
     def delete(self, path: str) -> Any:
         self.deletes.append(path)
@@ -134,6 +134,26 @@ class RequeueCases(unittest.TestCase):
         # Only the entry's newest group, and only this pull request's runs, were read.
         self.assertTrue(any("/actions/runs/900/jobs" in g for g in f.gets))
         self.assertFalse(any("/actions/runs/800/jobs" in g or "/actions/runs/700/jobs" in g for g in f.gets))
+
+    def test_runner_assigned_but_no_step_started_is_capacity(self) -> None:
+        f = Fake()
+        jobs = fixture("jobs_capacity")
+        jobs["jobs"][1]["runner_id"] = 42
+        jobs["jobs"][1]["steps"] = [{"name": "Set up job", "status": "completed", "conclusion": "cancelled", "started_at": None}]
+        f.routes[f"/repos/{REPO}/actions/runs/900/jobs"] = jobs
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+
+    def test_a_failure_hidden_by_a_later_attempt_still_counts(self) -> None:
+        f = Fake()
+        jobs = fixture("jobs_capacity")
+        retry = copy.deepcopy(fixture("jobs_real_failure")["jobs"][1])  # attempt 1 failed before the removal
+        jobs["jobs"].append(retry)
+        f.routes[f"/repos/{REPO}/actions/runs/900/jobs"] = jobs
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertTrue(any("/actions/runs/900/jobs?filter=all" in g for g in f.gets))
+        self.assertTrue(any("/check-runs?filter=all" in g for g in f.gets))
 
     def test_real_failure_gets_label_and_one_comment_with_links(self) -> None:
         f = Fake()
@@ -205,9 +225,53 @@ class RequeueCases(unittest.TestCase):
         f = Fake()
         f.set_reason("checks_timed_out")
         f.my_comment(rq.marker("reapproval", HEAD) + "\nheld")
+        f.prs[0]["labels"] = {"nodes": [{"name": "needs-reapproval"}]}
         run(f)
         self.assertEqual(len(f.mutations), 1)
         self.assertEqual(f.deletes, [f"/repos/{REPO}/issues/7/labels/needs-reapproval"])
+
+    def test_a_label_left_from_an_earlier_head_is_cleared_too(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("reapproval", "9" * 40))
+        f.prs[0]["labels"] = {"nodes": [{"name": "needs-reapproval"}, {"name": "other"}]}
+        run(f)
+        self.assertEqual(f.deletes, [f"/repos/{REPO}/issues/7/labels/needs-reapproval"])
+
+    def test_no_label_no_removal(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        run(f)
+        self.assertEqual(f.deletes, [])
+
+    def test_the_marker_is_written_before_the_enqueue(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        order: list[str] = []
+        post, gql = f.post, f.graphql
+        f.post = lambda p, b: (order.append("comment"), post(p, b))[1]  # type: ignore[method-assign]
+        f.graphql = lambda q, v: (order.append("enqueue") if q is qw.ENQUEUE_MUTATION else None, gql(q, v))[1]  # type: ignore[method-assign]
+        run(f)
+        self.assertEqual(order[-2:], ["comment", "enqueue"])
+
+    def test_more_than_100_reviews_are_all_read(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        bot_reviews = [{"state": "COMMENTED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "coderabbitai[bot]"}}] * 100
+        f.detail["reviews"] = {"pageInfo": {"hasPreviousPage": True, "startCursor": "c1"}, "nodes": bot_reviews}
+        older = fixture("detail_node")["reviews"]["nodes"]
+        gql = f.graphql
+        seen: list[Any] = []
+
+        def paged(q: str, v: dict[str, Any]) -> dict[str, Any]:
+            if q is rq.REVIEWS_QUERY:
+                seen.append(v["before"])
+                return {"node": {"reviews": {"pageInfo": {"hasPreviousPage": False, "startCursor": None}, "nodes": older}}}
+            return gql(q, v)
+
+        f.graphql = paged  # type: ignore[method-assign]
+        run(f)
+        self.assertEqual((seen, len(f.mutations)), (["c1"], 1))
 
     def test_reapproval_notice_is_posted_once(self) -> None:
         f = Fake()
@@ -229,6 +293,14 @@ class RequeueCases(unittest.TestCase):
         self.assertEqual(f.mutations, [])
 
     def test_owner_approval_later_dismissed_does_not_count(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["reviews"]["nodes"].append(
+            {"state": "DISMISSED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner"}})
+        run(f)
+        self.assertEqual(f.mutations, [])
+
+    def test_owner_approval_then_changes_requested_does_not_count(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
         f.detail["reviews"]["nodes"].append(
@@ -335,13 +407,14 @@ class RequeueCases(unittest.TestCase):
         self.assertTrue(any("[dry-run] would re-enqueue octo/app#7" in line for line in log))
         self.assertTrue(any("[dry-run] would comment" in line for line in log))
 
-    def test_refused_enqueue_fails_the_run_and_posts_no_marker(self) -> None:
+    def test_refused_enqueue_fails_the_run_and_takes_the_marker_back(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
         f.enqueue_error = "POST /graphql: FORBIDDEN: Resource not accessible by integration"
         status, _, out = run(f)
         self.assertEqual(status, 1)
-        self.assertEqual(f.comments(), [])
+        self.assertIn(rq.marker("requeued", HEAD), f.comments()[0])
+        self.assertEqual(f.deletes, [f"/repos/{REPO}/issues/comments/1001"])
         self.assertTrue(any("FORBIDDEN" in line for line in out))
 
 
@@ -350,7 +423,7 @@ class Discovery(unittest.TestCase):
         f = Fake()
         f.routes["/installation/repositories"]["repositories"].append({"full_name": "octo/gone", "default_branch": "main"})
         out: list[str] = []
-        self.assertEqual(qw.queue_repos(f, out.append), [(REPO, "main")])
+        self.assertEqual(qw.queue_repos(f, out.append), ([(REPO, "main")], 1))
         self.assertTrue(any("octo/gone" in line for line in out))  # 404 on rules: skipped, said
         self.assertFalse(any("octo/old" in g for g in f.gets))  # archived: never read
 
@@ -366,6 +439,13 @@ class Discovery(unittest.TestCase):
         for name in names:
             self.assertRegex(name, r"^[A-Za-z0-9._-]+$")
         self.assertIn(".github", names)
+
+    def test_unreadable_rules_fail_the_run_but_the_rest_is_watched(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.routes["/installation/repositories"]["repositories"].append({"full_name": "octo/gone", "default_branch": "main"})
+        status, _, _ = run(f)
+        self.assertEqual((status, len(f.mutations)), (1, 1))
 
     def test_listing_failure_fails_the_run(self) -> None:
         f = Fake()
@@ -407,6 +487,7 @@ class Config(unittest.TestCase):
 class SelfCheck(unittest.TestCase):
     NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
     WF = "/repos/octo/.github/actions/workflows/queue-watcher.yml"
+    BOT = {"login": "github-actions[bot]", "type": "Bot"}
 
     def fake(self, state: str = "active", finished: str | None = "2026-12-08T11:40:00Z",
              issues: list[dict[str, Any]] | None = None) -> Any:
@@ -439,6 +520,23 @@ class SelfCheck(unittest.TestCase):
     def go(self, f: Any, listed: list[str] | None = None) -> int:
         return sc.run(f, "octo/.github", "queue-watcher.yml", 60, self.NOW, out=lambda _: None, listed=listed)
 
+    def test_someone_elses_issue_with_the_marker_is_not_touched(self) -> None:
+        f = self.fake(finished="2026-12-08T09:00:00Z", issues=[{"number": 4, "body": sc.MARK, "user": {"login": "mallory", "type": "User"}}])
+        self.assertEqual(self.go(f), 1)
+        self.assertEqual(f.posts[0][0], "/repos/octo/.github/issues")
+
+    def test_not_set_up_yet_passes_quietly(self) -> None:
+        f = self.fake(finished=None)
+        self.assertEqual(sc.run(f, "octo/.github", "queue-watcher.yml", 60, self.NOW, out=lambda _: None,
+                                listed=["x"], configured=False), 0)
+        self.assertEqual(f.posts, [])
+
+    def test_variable_removed_after_it_ran_is_reported(self) -> None:
+        f = self.fake()
+        self.assertEqual(sc.run(f, "octo/.github", "queue-watcher.yml", 60, self.NOW, out=lambda _: None,
+                                configured=False), 1)
+        self.assertIn("QUEUE_WATCHER_CLIENT_ID is not set", f.posts[0][1]["body"])
+
     def test_list_matches_the_organization(self) -> None:
         f = self.fake()
         self.assertEqual(self.go(f, listed=["a", "b"]), 0)
@@ -470,7 +568,7 @@ class SelfCheck(unittest.TestCase):
         self.assertIn("180 minutes ago", body["body"])
 
     def test_disabled_comments_on_the_open_issue(self) -> None:
-        f = self.fake(state="disabled_inactivity", issues=[{"number": 5, "body": sc.MARK}])
+        f = self.fake(state="disabled_inactivity", issues=[{"number": 5, "body": sc.MARK, "user": self.BOT}])
         self.assertEqual(self.go(f), 1)
         self.assertEqual(f.posts[0][0], "/repos/octo/.github/issues/5/comments")
 
@@ -478,7 +576,9 @@ class SelfCheck(unittest.TestCase):
         self.assertEqual(self.go(self.fake(finished=None)), 1)
 
     def test_recovery_closes_the_issue(self) -> None:
-        f = self.fake(issues=[{"number": 5, "body": sc.MARK}, {"number": 6, "body": sc.MARK, "pull_request": {}}])
+        f = self.fake(issues=[{"number": 4, "body": sc.MARK, "user": {"login": "mallory", "type": "User"}},
+                              {"number": 5, "body": sc.MARK, "user": self.BOT},
+                              {"number": 6, "body": sc.MARK, "user": self.BOT, "pull_request": {}}])
         self.assertEqual(self.go(f), 0)
         self.assertEqual(f.patches, [("/repos/octo/.github/issues/5", {"state": "closed", "state_reason": "completed"})])
 

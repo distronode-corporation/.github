@@ -16,10 +16,16 @@ on:
 
 permissions: {}
 
+# One run at a time, so a scheduled and a dispatched run never both open the issue.
+concurrency:
+  group: queue-watcher-selfcheck
+  cancel-in-progress: false
+
+# Runs even while the watcher is off: before it was ever set up it passes quietly, and
+# after that a missing QUEUE_WATCHER_CLIENT_ID is reported like any other stop.
 jobs:
   check:
     name: check
-    if: vars.QUEUE_WATCHER_CLIENT_ID != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -35,4 +41,5 @@ jobs:
       - name: Check the watcher
         env:
           GH_TOKEN: ${{ github.token }}
+          CLIENT_ID_SET: ${{ vars.QUEUE_WATCHER_CLIENT_ID != '' && '1' || '' }}
         run: python3 -I -B .github/queue-watcher/selfcheck.py

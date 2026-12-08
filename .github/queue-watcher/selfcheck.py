@@ -33,13 +33,23 @@ from queue_watcher import ApiError, Http, get_pages, has_merge_queue, load_repo_
 
 TITLE = "Queue watcher needs attention"
 MARK = "<!-- queue-watcher:selfcheck -->"
+BOT = "github-actions[bot]"
 
 
 def parse_time(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def health(api: Any, repo: str, workflow: str, max_age: int, now: datetime) -> tuple[bool, str]:
+def health(api: Any, repo: str, workflow: str, max_age: int, now: datetime,
+           configured: bool = True) -> tuple[bool, str]:
+    if not configured:
+        # Not set up yet, or switched off by removing the variable. Once the watcher has
+        # ever succeeded, a missing variable is a fault, not "not set up".
+        runs = api.get(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=success&per_page=1") or {}
+        if runs.get("workflow_runs"):
+            return False, ("The variable QUEUE_WATCHER_CLIENT_ID is not set, so the watcher does not run, "
+                           "but it has run before.")
+        return True, "The watcher is not set up yet (no QUEUE_WATCHER_CLIENT_ID, no run ever); nothing to check."
     wf = api.get(f"/repos/{repo}/actions/workflows/{workflow}") or {}
     state = wf.get("state") or "unknown"
     if state != "active":
@@ -76,17 +86,21 @@ def drift(api: Any, org: str, listed: list[str]) -> str:
 
 
 def open_issue(api: Any, repo: str) -> dict[str, Any] | None:
-    for issue in api.get(f"/repos/{repo}/issues?state=open&per_page=100") or []:
-        if "pull_request" not in issue and MARK in (issue.get("body") or ""):
+    """The open self-check issue: written by this workflow's token, never one whose body
+    someone else wrote the marker into."""
+    for issue in get_pages(api, f"/repos/{repo}/issues?state=open", None):
+        user = issue.get("user") or {}
+        if ("pull_request" not in issue and user.get("login") == BOT and user.get("type") == "Bot"
+                and MARK in (issue.get("body") or "")):
             return issue
     return None
 
 
 def run(api: Any, repo: str, workflow: str, max_age: int, now: datetime,
-        out: Callable[[str], None] = print, listed: list[str] | None = None) -> int:
+        out: Callable[[str], None] = print, listed: list[str] | None = None, configured: bool = True) -> int:
     try:
-        ok, text = health(api, repo, workflow, max_age, now)
-        if listed is not None:
+        ok, text = health(api, repo, workflow, max_age, now, configured)
+        if listed is not None and configured:
             diff = drift(api, repo.split("/", 1)[0], listed)
             if diff:
                 ok, text = False, (text + " " + diff) if not ok else diff
@@ -121,6 +135,7 @@ def main() -> int:
         int(os.environ.get("MAX_AGE_MINUTES") or 60),
         datetime.now(timezone.utc),
         listed=load_repo_list(),
+        configured=bool(os.environ.get("CLIENT_ID_SET")),
     )
 
 

@@ -42,7 +42,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from queue_watcher import Actions, Api, ApiError, PullRequest, QueueEvent, Repo, get_pages
+from queue_watcher import MAX_PAGES, Actions, Api, ApiError, PullRequest, QueueEvent, Repo, get_pages
 
 RETRYABLE_REASONS = {"checks_timed_out"}
 WATCHED_REASONS = {"checks_timed_out", "failed_checks"}
@@ -54,12 +54,28 @@ LABEL_REAPPROVE = ("needs-reapproval", "fbca04", "Re-queue held: approve again a
 
 MARKER = re.compile(r"<!-- queue-watcher:([a-z-]+) sha=([0-9a-f]{40}) -->")
 
+REVIEWS_QUERY = """
+query($id: ID!, $before: String) {
+  node(id: $id) {
+    ... on PullRequest {
+      reviews(last: 100, before: $before) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes { state submittedAt author { login } }
+      }
+    }
+  }
+}
+"""
+
 DETAIL_QUERY = """
 query($id: ID!) {
   node(id: $id) {
     ... on PullRequest {
       headRefOid
-      reviews(last: 100) { nodes { state submittedAt author { login } } }
+      reviews(last: 100) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes { state submittedAt author { login } }
+      }
       timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
         nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } }
       }
@@ -118,7 +134,17 @@ def read_detail(api: Api, pr: PullRequest) -> Detail:
             candidates.append(ev["createdAt"])
             strong = True
     pushed = max(candidates) if strong and candidates else None
-    return Detail(head=head, pushed_at=pushed, reviews=(node.get("reviews") or {}).get("nodes") or [])
+    block = node.get("reviews") or {}
+    reviews = list(block.get("nodes") or [])
+    # Review bots write many reviews; an approval can sit behind more than 100 of them.
+    for _ in range(MAX_PAGES):
+        info = block.get("pageInfo") or {}
+        if not info.get("hasPreviousPage"):
+            return Detail(head=head, pushed_at=pushed, reviews=reviews)
+        block = ((api.graphql(REVIEWS_QUERY, {"id": pr.id, "before": info.get("startCursor")})
+                  .get("node") or {}).get("reviews") or {})
+        reviews = list(block.get("nodes") or []) + reviews
+    raise ApiError(f"#{pr.number}: too many pages of reviews")
 
 
 def codeowner_users(api: Api, repo: str, base: str) -> list[str] | None:
@@ -177,9 +203,10 @@ def approved_after_push(api: Api, repo: str, pr: PullRequest, detail: Detail) ->
 
 
 def _job_ran(job: dict[str, Any]) -> bool:
-    if job.get("runner_id"):
-        return True
-    return any(s.get("conclusion") in ("success", "failure") for s in job.get("steps") or [])
+    """Whether any step of the job started. A runner can be assigned and the job still be
+    cancelled before its first step; that is capacity too."""
+    return any(s.get("started_at") or s.get("conclusion") in ("success", "failure")
+               for s in job.get("steps") or [])
 
 
 def classify(api: Api, repo: Repo, pr: PullRequest, removed: QueueEvent) -> Verdict:
@@ -201,7 +228,8 @@ def classify(api: Api, repo: Repo, pr: PullRequest, removed: QueueEvent) -> Verd
     real: list[Failure] = []
     capacity: list[Failure] = []
     for r in (x for x in runs if x["head_sha"] == group):
-        jobs = get_pages(api, f"/repos/{repo.name}/actions/runs/{r['id']}/jobs", "jobs")
+        # Every attempt: a re-run after the removal must not hide what failed before it.
+        jobs = get_pages(api, f"/repos/{repo.name}/actions/runs/{r['id']}/jobs?filter=all", "jobs")
         if not jobs and r.get("conclusion") in FAILED:
             real.append(Failure(r.get("name") or "workflow", r.get("html_url") or ""))
         for j in jobs:
@@ -212,7 +240,7 @@ def classify(api: Api, repo: Repo, pr: PullRequest, removed: QueueEvent) -> Verd
                 capacity.append(f)
             else:
                 real.append(f)
-    for c in get_pages(api, f"/repos/{repo.name}/commits/{group}/check-runs?filter=latest", "check_runs"):
+    for c in get_pages(api, f"/repos/{repo.name}/commits/{group}/check-runs?filter=all", "check_runs"):
         if ((c.get("app") or {}).get("slug")) == "github-actions":
             continue  # the jobs above, read with their steps
         if c.get("conclusion") in FAILED and (c.get("completed_at") or "9") <= removed.at:
@@ -308,11 +336,19 @@ class Requeue:
                 "lets the next run re-queue it.",
             ]))
             return
-        act.enqueue(repo.name, pr)
-        if ("reapproval", sha) in marks:
-            act.unlabel(repo.name, pr.number, LABEL_REAPPROVE[0])
-        act.comment(repo.name, pr.number, "\n".join([
+        # The marker goes first, so a re-queue is never left unrecorded (which could let
+        # the same commit be re-queued twice). If GitHub refuses the re-queue, the marker
+        # is taken back, so the next run tries again.
+        mark_id = act.comment(repo.name, pr.number, "\n".join([
             marker("requeued", sha),
             f"Re-queued once: the merge queue removed this pull request (`{removed.reason}`, {verdict.kind}) "
             f"at `{sha[:12]}`, which was {why}. A second removal of this kind at this commit is not re-queued.",
         ]))
+        try:
+            act.enqueue(repo.name, pr)
+        except ApiError:
+            if mark_id is not None:
+                act.delete_comment(repo.name, mark_id)
+            raise
+        if LABEL_REAPPROVE[0] in pr.labels:
+            act.unlabel(repo.name, pr.number, LABEL_REAPPROVE[0])

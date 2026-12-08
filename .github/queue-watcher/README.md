@@ -59,7 +59,12 @@ Details, all in `requeue.py`:
   required commit status is not visible with the App's permissions, so a removal with no
   failed check run gets the real-failure notice, never a re-queue.
 - **Re-queue safety.** The mutation carries the head commit it checked
-  (`expectedHeadOid`), so GitHub refuses it if a push landed in between.
+  (`expectedHeadOid`), so GitHub refuses it if a push landed in between. The `requeued`
+  marker is written before the mutation, so a re-queue is never left unrecorded; if
+  GitHub refuses the mutation, the watcher deletes that comment of its own and the run
+  fails, and the next run tries again.
+- **Reading everything.** Every review page (review bots write many), and every attempt
+  of each job and check run, so a re-run after the removal cannot hide a failure.
 
 ## Switches
 
@@ -84,7 +89,10 @@ dry-run log covers it) and lists the App permission it needs here.
 `.github/workflows/queue-watcher-selfcheck.yml` runs weekly. It opens an issue (or
 comments on the open one) and fails when the watcher workflow is not active, has no
 successful scheduled run in the last hour, or `repos.txt` has drifted from the
-organization's merge-queue repositories; it closes the issue when all is well again.
+organization's merge-queue repositories; it closes the issue when all is well again. It
+runs even while the watcher is switched off: before the watcher has ever run it passes
+quietly, and after that a missing `QUEUE_WATCHER_CLIENT_ID` is reported like any other
+stop. Only an issue its own token opened counts as its issue.
 
 Its blind spot: GitHub disables every schedule of a public repository after 60 days
 without activity, the self-check's own schedule included, and a disabled workflow cannot

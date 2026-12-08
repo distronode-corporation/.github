@@ -61,6 +61,7 @@ query($owner: String!, $name: String!, $after: String) {
         headRefOid
         baseRefName
         author { login }
+        labels(first: 50) { nodes { name } }
         timelineItems(last: 50, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT]) {
           nodes {
             __typename
@@ -165,6 +166,7 @@ class PullRequest:
     base: str
     author: str
     events: list[QueueEvent]
+    labels: set[str] = field(default_factory=set)
 
     def last(self, kind: str) -> QueueEvent | None:
         found = [e for e in self.events if e.kind == kind]
@@ -195,6 +197,7 @@ def parse_pr(node: dict[str, Any]) -> PullRequest:
         base=node["baseRefName"],
         author=((node.get("author") or {}).get("login") or "ghost"),
         events=events,
+        labels={lab["name"] for lab in (node.get("labels") or {}).get("nodes") or [] if lab.get("name")},
     )
 
 
@@ -230,11 +233,15 @@ def has_merge_queue(api: Api, full: str, branch: str) -> bool:
     return any(isinstance(x, dict) and x.get("type") == "merge_queue" for x in rules)
 
 
-def queue_repos(api: Api, out: Callable[[str], None], expected: list[str] | None = None) -> list[tuple[str, str]]:
+def queue_repos(api: Api, out: Callable[[str], None],
+                expected: list[str] | None = None) -> tuple[list[tuple[str, str]], int]:
     """(full name, default branch) of every repository the token reaches (the workflow
-    scopes it to repos.txt) whose default branch has an active merge_queue rule. A name
-    in `expected` that is not among them gets a warning."""
+    scopes it to repos.txt) whose default branch has an active merge_queue rule, and the
+    number of repositories whose rules could not be read (the run then fails, so a
+    repository never drops out silently). A name in `expected` that is not among them
+    gets a warning."""
     found = []
+    errors = 0
     for r in get_pages(api, "/installation/repositories", "repositories"):
         if r.get("archived") or r.get("disabled"):
             continue
@@ -243,19 +250,21 @@ def queue_repos(api: Api, out: Callable[[str], None], expected: list[str] | None
             if has_merge_queue(api, full, branch):
                 found.append((full, branch))
         except ApiError as e:
-            out(f"::warning::{full}: could not read the branch rules ({e}); skipped")
+            errors += 1
+            out(f"::error::{full}: could not read the branch rules ({e}); skipped this run")
     names = {full.split("/", 1)[1] for full, _ in found}
     for name in expected or []:
         if name not in names:
             out(f"::warning::{name} is in repos.txt but has no merge queue the App can see "
                 "(not installed there, archived, or no merge_queue rule)")
-    return found
+    return found, errors
 
 
 class Actions:
     """Every write a module makes goes through here. In dry-run mode each one is logged
     as `[dry-run] would ...` and nothing is sent. The set of methods is the set of things
-    the watcher can ever do: comment, add or remove a label, enqueue."""
+    the watcher can ever do: comment (and take back its own comment), add or remove a
+    label, enqueue."""
 
     def __init__(self, api: Api, module: str, dry_run: bool, out: Callable[[str], None]) -> None:
         self.api = api
@@ -271,10 +280,17 @@ class Actions:
         self.out(line)
         return not self.dry_run
 
-    def comment(self, repo: str, number: int, body: str) -> None:
+    def comment(self, repo: str, number: int, body: str) -> int | None:
+        """Returns the new comment's id (None in dry-run mode)."""
         text = next((x for x in body.splitlines() if x.strip() and not x.startswith("<!--")), "")
         if self._say(f"comment on {repo}#{number}: {text[:120]}"):
-            self.api.post(f"/repos/{repo}/issues/{number}/comments", {"body": body})
+            return (self.api.post(f"/repos/{repo}/issues/{number}/comments", {"body": body}) or {}).get("id")
+        return None
+
+    def delete_comment(self, repo: str, comment_id: int) -> None:
+        """Only ever a comment this run just wrote (the roll-back of a refused enqueue)."""
+        if self._say(f"delete its own comment {comment_id} in {repo}"):
+            self.api.delete(f"/repos/{repo}/issues/comments/{comment_id}")
 
     def label(self, repo: str, number: int, name: str, color: str, description: str) -> None:
         if not self._say(f"label {repo}#{number} `{name}`"):
@@ -371,13 +387,13 @@ def run(
 ) -> tuple[int, list[str]]:
     """One pass over every queue repository. Returns (exit status, action log)."""
     deadline = clock() + TIME_BUDGET
-    failed = False
     log: list[str] = []
     try:
-        repos = queue_repos(api, out, expected)
+        repos, errors = queue_repos(api, out, expected)
     except ApiError as e:
         out(f"::error::Could not list the App's repositories: {e}")
         return 1, log
+    failed = errors > 0
     out(f"{len(repos)} repositories with a merge queue: {', '.join(r for r, _ in repos) or '(none)'}")
     registry = MODULES()
     modules = [(registry[m](), m in config.dry_run) for m in config.modules]
