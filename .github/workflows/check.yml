@@ -1,6 +1,6 @@
 name: Check
 
-# Every push to main and every pull request:
+# Every push to main, every pull request and every merge-queue run:
 #
 # - `hygiene`: no em or en dashes in any tracked file.
 # - `zizmor`: static analysis of these workflows.
@@ -18,6 +18,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 # Least privilege at the top level, so a job added later starts read-only. Nothing here
@@ -25,11 +27,12 @@ on:
 permissions:
   contents: read
 
-# Per ref and per trigger. Only pull requests cancel in flight: a superseded pull request
-# run is waste, a superseded main run is history.
+# Per ref and per trigger. Pull requests and merge-queue runs cancel in flight: a superseded
+# pull request run is waste, a superseded main run is history. A re-queued entry reuses its
+# queue ref, so without this its new run waits behind the dead run of the removed entry.
 concurrency:
   group: check-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 jobs:
   hygiene:
