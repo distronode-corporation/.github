@@ -63,8 +63,10 @@ Details, all in `requeue.py`:
   marker is written before the mutation, so a re-queue is never left unrecorded; if
   GitHub refuses the mutation, the watcher deletes that comment of its own and the run
   fails, and the next run tries again.
-- **Reading everything.** Every review page (review bots write many), and every attempt
-  of each job and check run, so a re-run after the removal cannot hide a failure.
+- **Reading everything.** Every review page (review bots write many), up to
+  `MAX_PAGES` (20) pages of 100, and every attempt of each job and check run, so a re-run
+  after the removal cannot hide a failure. A pull request past that cap is not acted on:
+  its repository's step logs an error and the run fails.
 
 ## Switches
 
@@ -92,7 +94,8 @@ successful scheduled run in the last hour, or `repos.txt` has drifted from the
 organization's merge-queue repositories; it closes the issue when all is well again. It
 runs even while the watcher is switched off: before the watcher has ever run it passes
 quietly, and after that a missing `QUEUE_WATCHER_CLIENT_ID` is reported like any other
-stop. Only an issue its own token opened counts as its issue.
+stop. Only an open issue opened by `github-actions[bot]` (type Bot, the job's own token)
+with the self-check marker counts as its issue.
 
 Its blind spot: GitHub disables every schedule of a public repository after 60 days
 without activity, the self-check's own schedule included, and a disabled workflow cannot
