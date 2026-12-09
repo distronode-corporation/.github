@@ -329,10 +329,12 @@ class Requeue:
             verdict = classify(api, repo, pr, removed)
         out(f"{where}: removed ({removed.reason}) at {removed.at}, {verdict.kind}")
         # A re-queue planned at this commit landed if the pull request was added to the
-        # queue after its marker; one that never landed is tried again below.
+        # queue after its marker (or in the same second: the add before the marker came
+        # before the removal, so it is always strictly older); one that never landed is
+        # tried again below.
         requeued_at = marks.get(("requeued", sha))
         added = pr.last("added")
-        landed = requeued_at is not None and added is not None and added.at > requeued_at
+        landed = requeued_at is not None and added is not None and added.at >= requeued_at
         if verdict.kind == "failure" or landed:
             repeat = verdict.kind != "failure"
             act.label(repo.name, pr.number, *LABEL_FAILED)

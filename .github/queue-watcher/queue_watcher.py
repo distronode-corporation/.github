@@ -322,6 +322,8 @@ class Actions:
     def enqueue(self, repo: str, pr: PullRequest) -> None:
         """Plans the re-queue; nothing is sent from here. The `requeue` job sends it with
         the head read here (expectedHeadOid), so a push in between is never queued."""
+        if any(e["id"] == pr.id and e["head"] == pr.head for e in self.plan):
+            return  # one matrix leg, and one write token, per pull request and head
         if self._say(f"re-enqueue {repo}#{pr.number} at {pr.head[:12]}"):
             self.plan.append({"repo": repo.split("/", 1)[1], "number": pr.number, "id": pr.id, "head": pr.head})
 
@@ -368,7 +370,7 @@ class Config:
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "Config":
         known = MODULES()
-        mods = [m.strip() for m in (env.get("QUEUE_WATCHER_MODULES") or "requeue").split(",") if m.strip()]
+        mods = list(dict.fromkeys(m.strip() for m in (env.get("QUEUE_WATCHER_MODULES") or "requeue").split(",") if m.strip()))
         unknown = [m for m in mods if m not in known]
         if unknown:
             raise ValueError(f"unknown module(s): {', '.join(unknown)}; known: {', '.join(sorted(known))}")
@@ -393,9 +395,12 @@ def run(
     clock: Callable[[], float] = time.monotonic,
     expected: list[str] | None = None,
     plan: list[dict[str, Any]] | None = None,
+    rotate: int = 0,
 ) -> tuple[int, list[str]]:
     """One pass over every queue repository. Returns (exit status, action log); planned
-    re-queues are appended to `plan`."""
+    re-queues are appended to `plan`. `rotate` (the run number) shifts where the pass
+    starts, so one repository's retries cannot take every re-queue slot (or the time
+    budget) run after run."""
     plan = plan if plan is not None else []
     deadline = clock() + TIME_BUDGET
     log: list[str] = []
@@ -406,6 +411,9 @@ def run(
         return 1, log
     failed = errors > 0
     out(f"{len(repos)} repositories with a merge queue: {', '.join(r for r, _ in repos) or '(none)'}")
+    if repos:
+        start = rotate % len(repos)
+        repos = repos[start:] + repos[:start]
     registry = MODULES()
     modules = [(registry[m](), m in config.dry_run) for m in config.modules]
     for full, branch in repos:
@@ -443,7 +451,9 @@ def main() -> int:
     bot = f"{slug}[bot]" if slug else ""
     print(f"modules: {', '.join(config.modules)}; dry-run: {', '.join(sorted(config.dry_run)) or 'none'}")
     plan: list[dict[str, Any]] = []
-    status, log = run(Http(token), config, bot, expected=load_repo_list(), plan=plan)
+    run_number = os.environ.get("GITHUB_RUN_NUMBER", "")
+    status, log = run(Http(token), config, bot, expected=load_repo_list(), plan=plan,
+                      rotate=int(run_number) if run_number.isdigit() else 0)
     # Written whatever the status: a marker already posted for a planned re-queue must
     # reach the `requeue` job even when another repository failed this run.
     path = os.environ.get("GITHUB_OUTPUT")

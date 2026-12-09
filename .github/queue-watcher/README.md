@@ -25,8 +25,8 @@ The watcher, in this version and every later one:
 - uses Contents: write for the merge queue mutation alone, through a token scoped to the
   one repository of the pull request and minted just before that mutation.
 
-Its only writes are: a comment, adding or removing one of its own labels, and putting a
-pull request in the merge queue (`Actions` in `queue_watcher.py` is the complete list;
+Its only writes are: a comment, creating one of its own labels in a repository and adding
+it to or removing it from a pull request, and putting a pull request in the merge queue (`Actions` in `queue_watcher.py` is the complete list;
 `enqueue.py` sends the one mutation).
 
 ## App permissions
@@ -96,7 +96,9 @@ Details, all in `requeue.py`:
   landed in between. A re-queue counts as done once the pull request was added to the
   queue after its marker. If the `requeue` leg failed or GitHub refused, the next run sees
   a marker with no add after it and plans the re-queue again (same checks, no new
-  comment). At most `MAX_REQUEUES` (20) re-queues are planned per run. A dry run plans
+  comment). At most `MAX_REQUEUES` (20) re-queues are planned per run, and each run starts
+  its pass at a different repository (by run number), so one repository's retries cannot
+  take every slot run after run. A dry run plans
   none, so the `requeue` job does not run and no write token is minted.
 - **Reading everything.** Every review page (review bots write many), up to
   `MAX_PAGES` (20) pages of 100, and every attempt of each job and check run, so a re-run

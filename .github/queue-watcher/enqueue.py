@@ -30,9 +30,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from queue_watcher import ENQUEUE_MUTATION, ApiError, Http, load_repo_list  # noqa: E402
 
 NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
-NODE_ID = re.compile(r"^PR_[A-Za-z0-9_-]{1,64}$")
+# A GraphQL node id, new (PR_...) or legacy (base64) format.
+NODE_ID = re.compile(r"^[A-Za-z0-9+/=_-]{1,200}$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
-NUMBER = re.compile(r"^[1-9][0-9]{0,6}$")
+NUMBER = re.compile(r"^[1-9][0-9]{0,9}$")
 
 
 def check(env: dict[str, str], listed: list[str]) -> tuple[str, str, str, str]:

@@ -290,6 +290,38 @@ class RequeueCases(unittest.TestCase):
         self.assertEqual(f.mutations, [])
         self.assertEqual(f.labels(), ["needs-reapproval"])
 
+    def test_a_marker_in_the_same_second_as_the_add_counts_as_landed(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", HEAD), at=f.prs[0]["timelineItems"]["nodes"][0]["createdAt"])
+        run(f)
+        self.assertEqual(f.mutations, [])
+        self.assertEqual(f.labels(), ["queue-failed"])
+
+    def test_a_module_listed_twice_plans_one_requeue(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        cfg = qw.Config.from_env({"QUEUE_WATCHER_MODULES": "requeue, requeue"})
+        self.assertEqual(cfg.modules, ["requeue"])
+        qw.run(f, qw.Config(modules=["requeue", "requeue"]), BOT, out=lambda _: None, plan=f.plan)
+        self.assertEqual(len(f.plan), 1)
+
+    def test_the_starting_repository_rotates_with_the_run_number(self) -> None:
+        f = Fake()
+        f.routes["/repos/octo/plain/rules/branches/main"] = [{"type": "merge_queue"}]
+        seen: list[str] = []
+        real = f.graphql
+
+        def spy(query: str, variables: dict[str, Any]) -> dict[str, Any]:
+            if query is qw.OPEN_PRS_QUERY:
+                seen.append(variables["name"])
+            return real(query, variables)
+
+        f.graphql = spy  # type: ignore[method-assign]
+        for rotate in (0, 1, 2):
+            qw.run(f, qw.Config(modules=["requeue"]), BOT, out=lambda _: None, rotate=rotate)
+        self.assertEqual(seen, ["app", "plain", "plain", "app", "app", "plain"])
+
     def test_the_plan_is_capped_per_run(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
@@ -506,12 +538,18 @@ class Enqueue(unittest.TestCase):
 
     def test_hostile_or_unlisted_inputs_send_nothing(self) -> None:
         for key, value in [("REPO", "other"), ("REPO", "../app"), ("OWNER", "a b"), ("NUMBER", "0"),
-                           ("NUMBER", "7;x"), ("PR_ID", "MDQ6VXNlcjE="), ("HEAD", "1" * 39), ("HEAD", "G" * 40),
+                           ("NUMBER", "7;x"), ("NUMBER", "12345678901"), ("PR_ID", "PR_x y"), ("PR_ID", "PR_$(id)"), ("HEAD", "1" * 39), ("HEAD", "G" * 40),
                            ("GH_TOKEN", "")]:
             api = self.Api()
             env = dict(self.ENV, **{key: value})
             self.assertEqual(self.go(env, api), 1, (key, value))
             self.assertEqual(api.calls, [], (key, value))
+
+    def test_legacy_node_ids_and_large_numbers_are_accepted(self) -> None:
+        api = self.Api()
+        env = dict(self.ENV, PR_ID="MDExOlB1bGxSZXF1ZXN0MQ==", NUMBER="12345678")
+        self.assertEqual(self.go(env, api), 0)
+        self.assertEqual(api.calls, [(qw.ENQUEUE_MUTATION, {"id": "MDExOlB1bGxSZXF1ZXN0MQ==", "head": HEAD})])
 
     def test_the_real_repos_txt_is_the_allow_list(self) -> None:
         self.assertEqual(eq.check(dict(self.ENV, REPO="district-assurance"), qw.load_repo_list())[0],
