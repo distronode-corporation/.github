@@ -484,6 +484,60 @@ class RequeueCases(unittest.TestCase):
         self.assertTrue(any("[dry-run] would re-enqueue octo/app#7" in line for line in log))
         self.assertTrue(any("[dry-run] would comment" in line for line in log))
 
+    def test_dry_run_counts_what_a_live_run_would_plan(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        would: list[dict[str, Any]] = []
+        qw.run(f, qw.Config(modules=["requeue"], dry_run={"requeue"}), BOT, out=lambda _: None,
+               plan=f.plan, would=would)
+        live = Fake()
+        live.set_reason("checks_timed_out")
+        run(live)
+        # The same entry a live run sends to the `requeue` job, kept apart from `plan`.
+        self.assertEqual((f.plan, would), ([], live.plan))
+
+    def test_dry_run_keeps_the_per_run_cap(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        would = [{"repo": "x", "number": n, "id": f"PR_{n}", "head": HEAD} for n in range(qw.MAX_REQUEUES)]
+        out: list[str] = []
+        qw.run(f, qw.Config(modules=["requeue"], dry_run={"requeue"}), BOT, out=out.append,
+               plan=f.plan, would=would)
+        self.assertEqual((len(would), f.plan), (qw.MAX_REQUEUES, []))
+        self.assertTrue(any("next run carries on" in line for line in out))
+
+    def main_output(self, f: Fake, dry: str) -> tuple[int, str, str, str]:
+        with tempfile.TemporaryDirectory() as d:
+            out_file, summary_file = Path(d) / "output", Path(d) / "summary"
+            env = {"GH_TOKEN": "t", "GITHUB_OUTPUT": str(out_file), "GITHUB_STEP_SUMMARY": str(summary_file),
+                   "QUEUE_WATCHER_MODULES": "requeue", "QUEUE_WATCHER_DRY_RUN": dry}
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
+                    contextlib.redirect_stdout(stdout):
+                status = qw.main()
+            return status, out_file.read_text(), summary_file.read_text(), stdout.getvalue()
+
+    def test_dry_run_summary_lists_the_requeues_and_the_output_stays_empty(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        status, output, summary, stdout = self.main_output(f, "all")
+        self.assertEqual((status, output, f.posts), (0, "requeue=[]\n", []))
+        for text in (stdout, summary):
+            self.assertIn("re-queues planned: 0", text)
+            self.assertIn("re-queues a live run would plan (dry run, not sent): 1", text)
+            self.assertIn(f"- app#7 at {HEAD[:12]}", text)
+
+    def test_live_output_carries_exactly_the_logged_requeues(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        status, output, summary, stdout = self.main_output(f, "")
+        entries = json.loads(output[len("requeue="):])
+        self.assertEqual((status, entries), (0, [{"repo": "app", "number": 7, "id": "PR_kwDOA", "head": HEAD}]))
+        logged = [line for line in stdout.splitlines() if " re-enqueue " in line]
+        self.assertEqual(logged, [f"[requeue] re-enqueue octo/app#7 at {HEAD[:12]}"])
+        self.assertIn("re-queues planned: 1", stdout)
+        self.assertNotIn("would plan", stdout + summary)
+
     def test_the_plan_reaches_the_step_output_even_when_the_run_fails(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")

@@ -98,8 +98,9 @@ Details, all in `requeue.py`:
   a marker with no add after it and plans the re-queue again (same checks, no new
   comment). At most `MAX_REQUEUES` (20) re-queues are planned per run, and each run starts
   its pass at a different repository (by run number), so one repository's retries cannot
-  take every slot run after run. A dry run plans
-  none, so the `requeue` job does not run and no write token is minted.
+  take every slot run after run. A dry run sends none to the `requeue` job, so it does
+  not run and no write token is minted; the log and the step summary instead count and
+  list the re-queues a live run would plan (same cap, same one per head commit).
 - **Reading everything.** Every review page (review bots write many), up to
   `MAX_PAGES` (20) pages of 100, and every attempt of each job and check run, so a re-run
   after the removal cannot hide a failure. A pull request past that cap is not acted on:

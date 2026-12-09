@@ -271,16 +271,22 @@ class Actions:
     """Every write a module makes goes through here. In dry-run mode each one is logged
     as `[dry-run] would ...` and nothing is sent. The set of methods is the set of things
     the watcher can ever do: comment, add or remove a label, and plan a re-queue (which
-    the workflow's `requeue` job carries out with its own token; see enqueue.py)."""
+    the workflow's `requeue` job carries out with its own token; see enqueue.py).
+
+    A re-queue decided in dry-run mode goes to `would`, never to `plan`: only `plan`
+    reaches the `requeue` job. Both count toward the per-run cap and the one-entry-per-head
+    rule, so a dry run reports exactly what a live run would plan."""
 
     def __init__(self, api: Api, module: str, dry_run: bool, out: Callable[[str], None],
-                 plan: list[dict[str, Any]] | None = None) -> None:
+                 plan: list[dict[str, Any]] | None = None,
+                 would: list[dict[str, Any]] | None = None) -> None:
         self.api = api
         self.module = module
         self.dry_run = dry_run
         self.out = out
         self.log: list[str] = []
         self.plan: list[dict[str, Any]] = plan if plan is not None else []
+        self.would: list[dict[str, Any]] = would if would is not None else []
         self._labels_ready: set[tuple[str, str]] = set()
 
     def _say(self, text: str) -> bool:
@@ -317,15 +323,18 @@ class Actions:
                     raise
 
     def plan_full(self) -> bool:
-        return len(self.plan) >= MAX_REQUEUES
+        return len(self.plan) + len(self.would) >= MAX_REQUEUES
 
     def enqueue(self, repo: str, pr: PullRequest) -> None:
         """Plans the re-queue; nothing is sent from here. The `requeue` job sends it with
         the head read here (expectedHeadOid), so a push in between is never queued."""
-        if any(e["id"] == pr.id and e["head"] == pr.head for e in self.plan):
+        if any(e["id"] == pr.id and e["head"] == pr.head for e in self.plan + self.would):
             return  # one matrix leg, and one write token, per pull request and head
+        entry = {"repo": repo.split("/", 1)[1], "number": pr.number, "id": pr.id, "head": pr.head}
         if self._say(f"re-enqueue {repo}#{pr.number} at {pr.head[:12]}"):
-            self.plan.append({"repo": repo.split("/", 1)[1], "number": pr.number, "id": pr.id, "head": pr.head})
+            self.plan.append(entry)
+        else:
+            self.would.append(entry)  # reported, never sent
 
 
 # Sent only by enqueue.py, with the per-repository token of the `requeue` job.
@@ -396,12 +405,14 @@ def run(
     expected: list[str] | None = None,
     plan: list[dict[str, Any]] | None = None,
     rotate: int = 0,
+    would: list[dict[str, Any]] | None = None,
 ) -> tuple[int, list[str]]:
     """One pass over every queue repository. Returns (exit status, action log); planned
-    re-queues are appended to `plan`. `rotate` (the run number) shifts where the pass
-    starts, so one repository's retries cannot take every re-queue slot (or the time
-    budget) run after run."""
+    re-queues are appended to `plan`, and those a dry-run module would plan to `would`.
+    `rotate` (the run number) shifts where the pass starts, so one repository's retries
+    cannot take every re-queue slot (or the time budget) run after run."""
     plan = plan if plan is not None else []
+    would = would if would is not None else []
     deadline = clock() + TIME_BUDGET
     log: list[str] = []
     try:
@@ -427,7 +438,7 @@ def run(
             out(f"::error::{full}: could not read the open pull requests: {e}")
             continue
         for module, dry in modules:
-            act = Actions(api, module.name, dry, out, plan)
+            act = Actions(api, module.name, dry, out, plan, would)
             try:
                 module.run(api, repo, act, bot, out)
             except ApiError as e:
@@ -451,23 +462,36 @@ def main() -> int:
     bot = f"{slug}[bot]" if slug else ""
     print(f"modules: {', '.join(config.modules)}; dry-run: {', '.join(sorted(config.dry_run)) or 'none'}")
     plan: list[dict[str, Any]] = []
+    would: list[dict[str, Any]] = []
     run_number = os.environ.get("GITHUB_RUN_NUMBER", "")
     status, log = run(Http(token), config, bot, expected=load_repo_list(), plan=plan,
-                      rotate=int(run_number) if run_number.isdigit() else 0)
+                      rotate=int(run_number) if run_number.isdigit() else 0, would=would)
     # Written whatever the status: a marker already posted for a planned re-queue must
-    # reach the `requeue` job even when another repository failed this run.
+    # reach the `requeue` job even when another repository failed this run. Only `plan`:
+    # a dry run's re-queues are reported below and never reach the write token.
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
         with open(path, "a", encoding="utf-8") as f:
             f.write(f"requeue={json.dumps(plan, separators=(',', ':'))}\n")
-    print(f"re-queues planned: {len(plan)}")
+    lines = summary(plan, would)
+    print("\n".join(lines))
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
         with open(path, "a", encoding="utf-8") as f:
             f.write("## Queue watcher\n\n")
             f.write("\n".join(f"- {line}" for line in log) or "No action.")
-            f.write("\n")
+            f.write("\n\n" + "\n".join(lines) + "\n")
     return status
+
+
+def summary(plan: list[dict[str, Any]], would: list[dict[str, Any]]) -> list[str]:
+    """The run's re-queue count: those sent to the `requeue` job, and, when a dry-run
+    module decided any, those a live run would have sent, one per line."""
+    lines = [f"re-queues planned: {len(plan)}"]
+    if would:
+        lines.append(f"re-queues a live run would plan (dry run, not sent): {len(would)}")
+        lines += [f"- {e['repo']}#{e['number']} at {e['head'][:12]}" for e in would]
+    return lines
 
 
 if __name__ == "__main__":
