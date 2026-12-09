@@ -20,6 +20,12 @@ State lives in the watcher's own comments, as a hidden marker per action and hea
 and a new push starts over. Only the App's own comments count, so nobody can switch an
 action off by pasting a marker.
 
+A re-queue is planned here and sent by the workflow's `requeue` job (enqueue.py), after
+the `requeued` marker is written. A re-queue counts as done once the pull request was
+added to the queue after its marker; a marker with no add after it (the `requeue` job
+failed, or GitHub refused) is tried again at the next run, with the same checks and no
+new comment.
+
 When the head commit was pushed: the review's `commit` field is not used, because after a
 force-push the API can report an approval of an older head against the new one. The push
 time is the latest of (a) the head commit's committer date, (b) every force-push event
@@ -252,13 +258,17 @@ def classify(api: Api, repo: Repo, pr: PullRequest, removed: QueueEvent) -> Verd
     return Verdict("failure", [], "no failed check run was found; a required commit status may have failed")
 
 
-def my_markers(api: Api, repo: str, number: int, bot: str) -> set[tuple[str, str]]:
-    found: set[tuple[str, str]] = set()
+def my_markers(api: Api, repo: str, number: int, bot: str) -> dict[tuple[str, str], str]:
+    """(kind, sha) of each marker in the App's own comments, with the time of the latest
+    comment that carries it."""
+    found: dict[tuple[str, str], str] = {}
     for c in get_pages(api, f"/repos/{repo}/issues/{number}/comments"):
         login = ((c.get("user") or {}).get("login") or "")
         if bot and login != bot:
             continue
-        found.update(MARKER.findall(c.get("body") or ""))
+        at = c.get("created_at") or ""
+        for m in MARKER.findall(c.get("body") or ""):
+            found[m] = max(found.get(m, ""), at)
     return found
 
 
@@ -318,7 +328,14 @@ class Requeue:
         else:
             verdict = classify(api, repo, pr, removed)
         out(f"{where}: removed ({removed.reason}) at {removed.at}, {verdict.kind}")
-        if verdict.kind == "failure" or ("requeued", sha) in marks:
+        # A re-queue planned at this commit landed if the pull request was added to the
+        # queue after its marker (or in the same second: the add before the marker came
+        # before the removal, so it is always strictly older); one that never landed is
+        # tried again below.
+        requeued_at = marks.get(("requeued", sha))
+        added = pr.last("added")
+        landed = requeued_at is not None and added is not None and added.at >= requeued_at
+        if verdict.kind == "failure" or landed:
             repeat = verdict.kind != "failure"
             act.label(repo.name, pr.number, *LABEL_FAILED)
             act.comment(repo.name, pr.number, failure_comment(sha, removed.reason, verdict, repeat))
@@ -336,19 +353,19 @@ class Requeue:
                 "lets the next run re-queue it.",
             ]))
             return
+        if act.plan_full():
+            out(f"{where}: re-queue limit for this run reached; the next run carries on")
+            return
         # The marker goes first, so a re-queue is never left unrecorded (which could let
-        # the same commit be re-queued twice). If GitHub refuses the re-queue, the marker
-        # is taken back, so the next run tries again.
-        mark_id = act.comment(repo.name, pr.number, "\n".join([
-            marker("requeued", sha),
-            f"Re-queued once: the merge queue removed this pull request (`{removed.reason}`, {verdict.kind}) "
-            f"at `{sha[:12]}`, which was {why}. A second removal of this kind at this commit is not re-queued.",
-        ]))
-        try:
-            act.enqueue(repo.name, pr)
-        except ApiError:
-            if mark_id is not None:
-                act.delete_comment(repo.name, mark_id)
-            raise
+        # the same commit be re-queued twice). The `requeue` job then sends it.
+        if requeued_at is None:
+            act.comment(repo.name, pr.number, "\n".join([
+                marker("requeued", sha),
+                f"Re-queued once: the merge queue removed this pull request (`{removed.reason}`, {verdict.kind}) "
+                f"at `{sha[:12]}`, which was {why}. A second removal of this kind at this commit is not re-queued.",
+            ]))
+        else:
+            out(f"{where}: the re-queue planned at {requeued_at} never landed; planning it again")
+        act.enqueue(repo.name, pr)
         if LABEL_REAPPROVE[0] in pr.labels:
             act.unlabel(repo.name, pr.number, LABEL_REAPPROVE[0])

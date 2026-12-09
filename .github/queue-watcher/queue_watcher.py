@@ -6,10 +6,14 @@
 Called every 5 minutes by `.github/workflows/queue-watcher.yml`, with an installation
 token of the queue watcher GitHub App (GH_TOKEN), scoped by the workflow to the
 repositories in repos.txt. It finds those whose default branch has an active merge queue
-rule, reads each open pull
-request once, and hands the repository to each enabled module. A module decides what to
-do and asks an `Actions` object to do it; in dry-run mode that object logs the intended
-action and changes nothing.
+rule, reads each open pull request once, and hands the repository to each enabled module.
+A module decides what to do and asks an `Actions` object to do it; in dry-run mode that
+object logs the intended action and changes nothing.
+
+This token cannot put a pull request in a merge queue (no Merge queues or Contents
+write). A re-queue is only planned here: the plan goes to the step output `requeue`, and
+the workflow's `requeue` job mints a second token per pull request, scoped to its one
+repository, and runs enqueue.py, which makes the one mutation and nothing else.
 
 Modules (MODULES below). Each one has its own enable and dry-run switch:
 
@@ -22,7 +26,7 @@ Modules (MODULES below). Each one has its own enable and dry-run switch:
   notice. See requeue.py.
 
 Hard limits, for every module and every version: the watcher never approves, merges,
-pushes, edits code or files, or touches a secret. The App's permissions are the second
+pushes, creates a ref, tag or release, edits code or files, or touches a secret. The App's permissions are the second
 line of that: see README.md.
 
 Exit status: 0 when every repository was read and every action succeeded (or was only
@@ -47,6 +51,9 @@ MAX_PAGES = 20
 # Seconds of work per run. The job's timeout is 5 minutes and the schedule is every 5;
 # a run that runs out stops cleanly and the next one carries on.
 TIME_BUDGET = 200.0
+# Re-queues planned per run (each is one leg of the `requeue` job's matrix); the rest
+# wait for the next run.
+MAX_REQUEUES = 20
 
 OPEN_PRS_QUERY = """
 query($owner: String!, $name: String!, $after: String) {
@@ -263,15 +270,17 @@ def queue_repos(api: Api, out: Callable[[str], None],
 class Actions:
     """Every write a module makes goes through here. In dry-run mode each one is logged
     as `[dry-run] would ...` and nothing is sent. The set of methods is the set of things
-    the watcher can ever do: comment (and take back its own comment), add or remove a
-    label, enqueue."""
+    the watcher can ever do: comment, add or remove a label, and plan a re-queue (which
+    the workflow's `requeue` job carries out with its own token; see enqueue.py)."""
 
-    def __init__(self, api: Api, module: str, dry_run: bool, out: Callable[[str], None]) -> None:
+    def __init__(self, api: Api, module: str, dry_run: bool, out: Callable[[str], None],
+                 plan: list[dict[str, Any]] | None = None) -> None:
         self.api = api
         self.module = module
         self.dry_run = dry_run
         self.out = out
         self.log: list[str] = []
+        self.plan: list[dict[str, Any]] = plan if plan is not None else []
         self._labels_ready: set[tuple[str, str]] = set()
 
     def _say(self, text: str) -> bool:
@@ -286,11 +295,6 @@ class Actions:
         if self._say(f"comment on {repo}#{number}: {text[:120]}"):
             return (self.api.post(f"/repos/{repo}/issues/{number}/comments", {"body": body}) or {}).get("id")
         return None
-
-    def delete_comment(self, repo: str, comment_id: int) -> None:
-        """Only ever a comment this run just wrote (the roll-back of a refused enqueue)."""
-        if self._say(f"delete its own comment {comment_id} in {repo}"):
-            self.api.delete(f"/repos/{repo}/issues/comments/{comment_id}")
 
     def label(self, repo: str, number: int, name: str, color: str, description: str) -> None:
         if not self._say(f"label {repo}#{number} `{name}`"):
@@ -312,13 +316,19 @@ class Actions:
                 if "HTTP 404" not in str(e):  # 404: the label is not on it
                     raise
 
+    def plan_full(self) -> bool:
+        return len(self.plan) >= MAX_REQUEUES
+
     def enqueue(self, repo: str, pr: PullRequest) -> None:
+        """Plans the re-queue; nothing is sent from here. The `requeue` job sends it with
+        the head read here (expectedHeadOid), so a push in between is never queued."""
+        if any(e["id"] == pr.id and e["head"] == pr.head for e in self.plan):
+            return  # one matrix leg, and one write token, per pull request and head
         if self._say(f"re-enqueue {repo}#{pr.number} at {pr.head[:12]}"):
-            # expectedHeadOid: GitHub refuses if the head moved since it was read, so a
-            # push between the read and this call is never queued on the old approval.
-            self.api.graphql(ENQUEUE_MUTATION, {"id": pr.id, "head": pr.head})
+            self.plan.append({"repo": repo.split("/", 1)[1], "number": pr.number, "id": pr.id, "head": pr.head})
 
 
+# Sent only by enqueue.py, with the per-repository token of the `requeue` job.
 ENQUEUE_MUTATION = """
 mutation($id: ID!, $head: GitObjectID!) {
   enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) {
@@ -360,7 +370,7 @@ class Config:
     @classmethod
     def from_env(cls, env: dict[str, str]) -> "Config":
         known = MODULES()
-        mods = [m.strip() for m in (env.get("QUEUE_WATCHER_MODULES") or "requeue").split(",") if m.strip()]
+        mods = list(dict.fromkeys(m.strip() for m in (env.get("QUEUE_WATCHER_MODULES") or "requeue").split(",") if m.strip()))
         unknown = [m for m in mods if m not in known]
         if unknown:
             raise ValueError(f"unknown module(s): {', '.join(unknown)}; known: {', '.join(sorted(known))}")
@@ -384,8 +394,14 @@ def run(
     out: Callable[[str], None] = print,
     clock: Callable[[], float] = time.monotonic,
     expected: list[str] | None = None,
+    plan: list[dict[str, Any]] | None = None,
+    rotate: int = 0,
 ) -> tuple[int, list[str]]:
-    """One pass over every queue repository. Returns (exit status, action log)."""
+    """One pass over every queue repository. Returns (exit status, action log); planned
+    re-queues are appended to `plan`. `rotate` (the run number) shifts where the pass
+    starts, so one repository's retries cannot take every re-queue slot (or the time
+    budget) run after run."""
+    plan = plan if plan is not None else []
     deadline = clock() + TIME_BUDGET
     log: list[str] = []
     try:
@@ -395,6 +411,9 @@ def run(
         return 1, log
     failed = errors > 0
     out(f"{len(repos)} repositories with a merge queue: {', '.join(r for r, _ in repos) or '(none)'}")
+    if repos:
+        start = rotate % len(repos)
+        repos = repos[start:] + repos[:start]
     registry = MODULES()
     modules = [(registry[m](), m in config.dry_run) for m in config.modules]
     for full, branch in repos:
@@ -408,7 +427,7 @@ def run(
             out(f"::error::{full}: could not read the open pull requests: {e}")
             continue
         for module, dry in modules:
-            act = Actions(api, module.name, dry, out)
+            act = Actions(api, module.name, dry, out, plan)
             try:
                 module.run(api, repo, act, bot, out)
             except ApiError as e:
@@ -431,7 +450,17 @@ def main() -> int:
     slug = os.environ.get("APP_SLUG", "")
     bot = f"{slug}[bot]" if slug else ""
     print(f"modules: {', '.join(config.modules)}; dry-run: {', '.join(sorted(config.dry_run)) or 'none'}")
-    status, log = run(Http(token), config, bot, expected=load_repo_list())
+    plan: list[dict[str, Any]] = []
+    run_number = os.environ.get("GITHUB_RUN_NUMBER", "")
+    status, log = run(Http(token), config, bot, expected=load_repo_list(), plan=plan,
+                      rotate=int(run_number) if run_number.isdigit() else 0)
+    # Written whatever the status: a marker already posted for a planned re-queue must
+    # reach the `requeue` job even when another repository failed this run.
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"requeue={json.dumps(plan, separators=(',', ':'))}\n")
+    print(f"re-queues planned: {len(plan)}")
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
         with open(path, "a", encoding="utf-8") as f:
