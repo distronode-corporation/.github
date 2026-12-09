@@ -71,7 +71,8 @@ jobs:
           private-key: ${{ secrets.QUEUE_WATCHER_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.repos.outputs.list }}
-          permission-pull-requests: write # comments, labels, the merge queue mutation
+          permission-pull-requests: write # comments, labels
+          permission-merge-queues: write # the merge queue mutation (enqueuePullRequest)
           permission-contents: read # CODEOWNERS
           permission-checks: read # check runs and check suites of a commit
           permission-actions: read # merge-group workflow runs and their jobs
