@@ -609,6 +609,26 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("secrets: inherit", text)
         self.assertIn("cron: '*/5 * * * *'", text)
 
+    def test_token_permissions(self) -> None:
+        """The token asks for exactly what the writes in `Actions` need, and no more."""
+        text = WORKFLOW.read_text()
+        perms = sorted(
+            line.split("#")[0].strip()
+            for line in text.splitlines()
+            if line.strip().startswith("permission-")
+        )
+        self.assertEqual(
+            perms,
+            [
+                "permission-actions: read",
+                "permission-checks: read",
+                "permission-contents: read",
+                "permission-merge-queues: write",
+                "permission-metadata: read",
+                "permission-pull-requests: write",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,19 @@ The watcher, in this version and every later one:
 Its only writes are: a comment, adding or removing one of its own labels, and putting a
 pull request in the merge queue (`Actions` in `queue_watcher.py` is the complete list).
 
+## App permissions
+
+The token the workflow mints asks for these, and nothing else (a test pins the list):
+
+| Permission | Why |
+| --- | --- |
+| Pull requests: write | Comments and labels |
+| Merge queues: write | Putting a pull request back in the merge queue |
+| Contents: read | CODEOWNERS |
+| Checks: read | Check runs and check suites of a commit |
+| Actions: read | Merge-group workflow runs and their jobs |
+| Metadata: read | Branch rules, collaborator permission |
+
 ## What it does (module `requeue`)
 
 For each open pull request whose latest removal from the queue is newer than its latest

@@ -3,6 +3,7 @@
 # rule on its default branch; the weekly self-check compares this list with the
 # organization's public repositories that have one and reports any difference.
 .github
+bridgewatch
 district-android
 district-assurance
 district-core-rust
