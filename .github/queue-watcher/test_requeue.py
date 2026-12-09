@@ -745,7 +745,7 @@ class Workflow(unittest.TestCase):
             if "uses:" in line:
                 self.assertRegex(line, r"@[0-9a-f]{40} # v\d")
         self.assertNotIn("secrets: inherit", text)
-        self.assertIn("cron: '*/5 * * * *'", text)
+        self.assertIn("cron: '7,22,37,52 * * * *'", text)
 
     @staticmethod
     def mints(text: str) -> list[tuple[str, str, list[str]]]:

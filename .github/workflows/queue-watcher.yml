@@ -29,7 +29,7 @@ name: Queue watcher
 # `enqueuePullRequest` and nothing else. A dry run plans nothing, so no write token.
 on:
   schedule:
-    - cron: '*/5 * * * *' # every 5 minutes; GitHub may start a scheduled run late
+    - cron: '7,22,37,52 * * * *' # every 15 minutes at off-minutes; GitHub may start a scheduled run late
   workflow_dispatch:
     inputs:
       dry_run:
