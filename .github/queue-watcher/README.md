@@ -19,24 +19,43 @@ The watcher, in this version and every later one:
 - never approves a pull request;
 - never merges one (it only puts an already approved pull request back in the queue, and
   the queue merges it under the repository's own rules);
-- never pushes, and never edits code, files or branches;
-- never reads, writes or prints a secret other than using its own App key to get a token.
+- never pushes, and never creates a ref, a tag or a release;
+- never edits code, files or branches;
+- never reads, writes or prints a secret other than using its own App key to get a token;
+- uses Contents: write for the merge queue mutation alone, through a token scoped to the
+  one repository of the pull request and minted just before that mutation.
 
 Its only writes are: a comment, adding or removing one of its own labels, and putting a
-pull request in the merge queue (`Actions` in `queue_watcher.py` is the complete list).
+pull request in the merge queue (`Actions` in `queue_watcher.py` is the complete list;
+`enqueue.py` sends the one mutation).
 
 ## App permissions
 
-The token the workflow mints asks for these, and nothing else (a test pins the list):
+The App holds Contents: write because GitHub refuses `enqueuePullRequest` (and
+`enablePullRequestAutoMerge`) to an installation token without it, even with Merge queues:
+write. The workflow keeps that permission out of everything else with two tokens; a test
+pins both lists and the step that uses the second.
+
+The `watch` job's token, scoped to `repos.txt`, reads, comments and labels. It cannot put
+a pull request in a queue:
 
 | Permission | Why |
 | --- | --- |
 | Pull requests: write | Comments and labels |
-| Merge queues: write | Putting a pull request back in the merge queue |
 | Contents: read | CODEOWNERS |
 | Checks: read | Check runs and check suites of a commit |
 | Actions: read | Merge-group workflow runs and their jobs |
 | Metadata: read | Branch rules, collaborator permission |
+
+The `requeue` job's token, minted once per planned re-queue, scoped to that pull
+request's one repository, used by one step that runs `enqueue.py` (one mutation, no other
+call), and revoked when that leg ends:
+
+| Permission | Why |
+| --- | --- |
+| Contents: write | Required by GitHub for `enqueuePullRequest`; never used to push |
+| Merge queues: write | `enqueuePullRequest` |
+| Pull requests: write | `enqueuePullRequest` |
 
 ## What it does (module `requeue`)
 
@@ -71,11 +90,14 @@ Details, all in `requeue.py`:
   removal. Jobs still running then were cancelled by the removal and do not count. A
   required commit status is not visible with the App's permissions, so a removal with no
   failed check run gets the real-failure notice, never a re-queue.
-- **Re-queue safety.** The mutation carries the head commit it checked
-  (`expectedHeadOid`), so GitHub refuses it if a push landed in between. The `requeued`
-  marker is written before the mutation, so a re-queue is never left unrecorded; if
-  GitHub refuses the mutation, the watcher deletes that comment of its own and the run
-  fails, and the next run tries again.
+- **Re-queue safety.** The `watch` job decides and writes the `requeued` marker, then
+  plans the re-queue in its output; the `requeue` job sends it. The mutation carries the
+  head commit the watcher checked (`expectedHeadOid`), so GitHub refuses it if a push
+  landed in between. A re-queue counts as done once the pull request was added to the
+  queue after its marker. If the `requeue` leg failed or GitHub refused, the next run sees
+  a marker with no add after it and plans the re-queue again (same checks, no new
+  comment). At most `MAX_REQUEUES` (20) re-queues are planned per run. A dry run plans
+  none, so the `requeue` job does not run and no write token is minted.
 - **Reading everything.** Every review page (review bots write many), up to
   `MAX_PAGES` (20) pages of 100, and every attempt of each job and check run, so a re-run
   after the removal cannot hide a failure. A pull request past that cap is not acted on:

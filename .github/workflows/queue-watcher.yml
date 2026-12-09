@@ -18,10 +18,18 @@ name: Queue watcher
 #   list of modules. It wins over a dispatch with `dry_run` off.
 # The variable QUEUE_WATCHER_MODULES picks the modules (default `requeue`).
 #
-# Never approves, merges, pushes, edits code or touches a secret other than its own key.
+# Never approves, merges, pushes, creates a ref, tag or release, edits code or touches a
+# secret other than its own key.
+#
+# Two tokens. The `watch` job's token reads and comments, and cannot queue anything
+# (Contents: read, no Merge queues). A re-queue it decides on is planned in its output
+# `requeue`; the `requeue` job then mints, per planned pull request and just before the
+# one mutation, a token scoped to that pull request's repository with Contents: write
+# (GitHub refuses `enqueuePullRequest` without it), and runs enqueue.py, which sends
+# `enqueuePullRequest` and nothing else. A dry run plans nothing, so no write token.
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '*/5 * * * *' # every 5 minutes; GitHub may start a scheduled run late
   workflow_dispatch:
     inputs:
       dry_run:
@@ -46,6 +54,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read # check out the watcher's code
+    outputs:
+      requeue: ${{ steps.watch.outputs.requeue }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,7 +72,7 @@ jobs:
           echo "list=$list" >> "$GITHUB_OUTPUT"
 
       # Scoped to those repositories and to exactly what the watcher uses; revoked when
-      # the job ends.
+      # the job ends. It cannot queue a pull request: that is the `requeue` job's token.
       - name: Mint the App token
         id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -72,7 +82,6 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.repos.outputs.list }}
           permission-pull-requests: write # comments, labels
-          permission-merge-queues: write # the merge queue mutation (enqueuePullRequest)
           permission-contents: read # CODEOWNERS
           permission-checks: read # check runs and check suites of a commit
           permission-actions: read # merge-group workflow runs and their jobs
@@ -82,6 +91,7 @@ jobs:
         run: python3 -I -B -m unittest discover -s .github/queue-watcher -t .github/queue-watcher
 
       - name: Watch the queues
+        id: watch
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
@@ -96,3 +106,49 @@ jobs:
             export QUEUE_WATCHER_DRY_RUN="$VAR_DRY_RUN"
           fi
           python3 -I -B .github/queue-watcher/queue_watcher.py
+
+  # One leg per re-queue the `watch` job planned (none in a dry run). Runs even when the
+  # watch job failed for another repository, since a planned re-queue's marker is
+  # already written; a leg that fails is planned again by the next run.
+  requeue:
+    name: requeue ${{ matrix.repo }}#${{ matrix.number }}
+    needs: watch
+    if: ${{ !cancelled() && needs.watch.outputs.requeue != '' && needs.watch.outputs.requeue != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # check out the watcher's code
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.watch.outputs.requeue) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/queue-watcher
+
+      # The only token with Contents: write: one repository, minted just before the one
+      # mutation, revoked when the leg ends. Used by the next step alone.
+      - name: Mint the re-queue token
+        id: requeue-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.QUEUE_WATCHER_CLIENT_ID }}
+          private-key: ${{ secrets.QUEUE_WATCHER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ matrix.repo }}
+          permission-contents: write # enqueuePullRequest is refused without it; never used to push
+          permission-merge-queues: write # enqueuePullRequest
+          permission-pull-requests: write # enqueuePullRequest
+
+      - name: Re-queue
+        env:
+          GH_TOKEN: ${{ steps.requeue-token.outputs.token }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ matrix.repo }}
+          NUMBER: ${{ matrix.number }}
+          PR_ID: ${{ matrix.id }}
+          HEAD: ${{ matrix.head }}
+        run: python3 -I -B .github/queue-watcher/enqueue.py

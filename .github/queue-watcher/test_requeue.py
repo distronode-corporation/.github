@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
+import io
 import json
+import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,6 +19,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import enqueue as eq  # noqa: E402
 import queue_watcher as qw  # noqa: E402
 import requeue as rq  # noqa: E402
 import selfcheck as sc  # noqa: E402
@@ -58,8 +64,9 @@ class Fake:
         self.gets: list[str] = []
         self.posts: list[tuple[str, dict[str, Any]]] = []
         self.deletes: list[str] = []
+        # The re-queues the watch job planned, as (id, head): what the `requeue` job sends.
         self.mutations: list[dict[str, Any]] = []
-        self.enqueue_error: str | None = None
+        self.plan: list[dict[str, Any]] = []
 
     # The Api protocol
     def get(self, path: str) -> Any:
@@ -84,10 +91,7 @@ class Fake:
         if query is rq.DETAIL_QUERY:
             return {"node": copy.deepcopy(self.detail)}
         if query is qw.ENQUEUE_MUTATION:
-            if self.enqueue_error:
-                raise qw.ApiError(self.enqueue_error)
-            self.mutations.append(variables)
-            return {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+            raise AssertionError("the watch job's token never sends the re-queue mutation")
         raise AssertionError("unexpected query")
 
     # Helpers for the tests
@@ -100,14 +104,17 @@ class Fake:
     def labels(self) -> list[str]:
         return [lab for p, b in self.posts if p.endswith("/labels") and "labels" in b for lab in b["labels"]]
 
-    def my_comment(self, body: str, login: str = BOT) -> None:
-        self.routes[f"/repos/{REPO}/issues/7/comments"].append({"user": {"login": login}, "body": body})
+    def my_comment(self, body: str, login: str = BOT, at: str = "2026-12-08T15:20:00Z") -> None:
+        """A comment on #7. The default time is before the fixture's add to the queue, so
+        a `requeued` marker there is a re-queue that landed."""
+        self.routes[f"/repos/{REPO}/issues/7/comments"].append({"user": {"login": login}, "body": body, "created_at": at})
 
 
 def run(fake: Fake, dry: bool = False) -> tuple[int, list[str], list[str]]:
     out: list[str] = []
     cfg = qw.Config(modules=["requeue"], dry_run={"requeue"} if dry else set())
-    status, log = qw.run(fake, cfg, BOT, out=out.append)
+    status, log = qw.run(fake, cfg, BOT, out=out.append, plan=fake.plan)
+    fake.mutations = [{"id": e["id"], "head": e["head"]} for e in fake.plan]
     return status, log, out
 
 
@@ -118,6 +125,7 @@ class RequeueCases(unittest.TestCase):
         status, _, _ = run(f)
         self.assertEqual(status, 0)
         self.assertEqual(f.mutations, [{"id": "PR_kwDOA", "head": HEAD}])
+        self.assertEqual(f.plan, [{"repo": "app", "number": 7, "id": "PR_kwDOA", "head": HEAD}])
         self.assertEqual(len(f.comments()), 1)
         self.assertIn(rq.marker("requeued", HEAD), f.comments()[0])
         self.assertIn("approved by @owner", f.comments()[0])
@@ -244,15 +252,51 @@ class RequeueCases(unittest.TestCase):
         run(f)
         self.assertEqual(f.deletes, [])
 
-    def test_the_marker_is_written_before_the_enqueue(self) -> None:
+    def test_the_marker_is_written_before_the_enqueue_is_planned(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
-        order: list[str] = []
-        post, gql = f.post, f.graphql
-        f.post = lambda p, b: (order.append("comment"), post(p, b))[1]  # type: ignore[method-assign]
-        f.graphql = lambda q, v: (order.append("enqueue") if q is qw.ENQUEUE_MUTATION else None, gql(q, v))[1]  # type: ignore[method-assign]
+        seen: list[int] = []
+        real = qw.Actions.enqueue
+
+        def spy(act: qw.Actions, repo: str, pr: qw.PullRequest) -> None:
+            seen.append(len(f.comments()))
+            real(act, repo, pr)
+
+        qw.Actions.enqueue = spy  # type: ignore[method-assign]
+        try:
+            run(f)
+        finally:
+            qw.Actions.enqueue = real  # type: ignore[method-assign]
+        self.assertEqual(seen, [1])
+        self.assertEqual(len(f.plan), 1)
+
+    def test_a_planned_requeue_that_never_landed_is_planned_again_without_a_new_comment(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        # The marker is newer than the last add: the `requeue` job never got it queued.
+        f.my_comment(rq.marker("requeued", HEAD), at="2026-12-08T15:45:00Z")
+        status, _, out = run(f)
+        self.assertEqual(status, 0)
+        self.assertEqual(f.mutations, [{"id": "PR_kwDOA", "head": HEAD}])
+        self.assertEqual((f.comments(), f.labels()), ([], []))
+        self.assertTrue(any("never landed" in line for line in out))
+
+    def test_a_planned_requeue_that_never_landed_still_needs_the_approval(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", HEAD), at="2026-12-08T15:45:00Z")
+        f.detail["reviews"]["nodes"] = []
         run(f)
-        self.assertEqual(order[-2:], ["comment", "enqueue"])
+        self.assertEqual(f.mutations, [])
+        self.assertEqual(f.labels(), ["needs-reapproval"])
+
+    def test_the_plan_is_capped_per_run(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.plan.extend([{"repo": "x", "number": n, "id": f"PR_{n}", "head": HEAD} for n in range(qw.MAX_REQUEUES)])
+        _, _, out = run(f)
+        self.assertEqual((len(f.plan), f.comments()), (qw.MAX_REQUEUES, []))
+        self.assertTrue(any("next run carries on" in line for line in out))
 
     def test_more_than_100_reviews_are_all_read(self) -> None:
         f = Fake()
@@ -403,19 +447,75 @@ class RequeueCases(unittest.TestCase):
         f = Fake()
         f.set_reason("checks_timed_out")
         status, log, _ = run(f, dry=True)
-        self.assertEqual((status, f.posts, f.mutations, f.deletes), (0, [], [], []))
+        # Nothing planned, so the `requeue` job does not run and no write token is minted.
+        self.assertEqual((status, f.posts, f.plan, f.deletes), (0, [], [], []))
         self.assertTrue(any("[dry-run] would re-enqueue octo/app#7" in line for line in log))
         self.assertTrue(any("[dry-run] would comment" in line for line in log))
 
-    def test_refused_enqueue_fails_the_run_and_takes_the_marker_back(self) -> None:
+    def test_the_plan_reaches_the_step_output_even_when_the_run_fails(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
-        f.enqueue_error = "POST /graphql: FORBIDDEN: Resource not accessible by integration"
-        status, _, out = run(f)
+        f.routes["/installation/repositories"]["repositories"].append({"full_name": "octo/gone", "default_branch": "main"})
+        with tempfile.TemporaryDirectory() as d:
+            out_file = Path(d) / "output"
+            env = {"GH_TOKEN": "t", "GITHUB_OUTPUT": str(out_file), "QUEUE_WATCHER_MODULES": "requeue"}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                status = qw.main()
+            line = out_file.read_text()
         self.assertEqual(status, 1)
-        self.assertIn(rq.marker("requeued", HEAD), f.comments()[0])
-        self.assertEqual(f.deletes, [f"/repos/{REPO}/issues/comments/1001"])
-        self.assertTrue(any("FORBIDDEN" in line for line in out))
+        self.assertTrue(line.startswith("requeue=") and line.endswith("\n"))
+        self.assertEqual(json.loads(line[len("requeue="):]), [{"repo": "app", "number": 7, "id": "PR_kwDOA", "head": HEAD}])
+
+
+class Enqueue(unittest.TestCase):
+    """enqueue.py, the only code that runs with the write token: one mutation, checked inputs."""
+
+    ENV = {"GH_TOKEN": "t", "OWNER": "octo", "REPO": "app", "NUMBER": "7", "PR_ID": "PR_kwDOA", "HEAD": HEAD}
+
+    class Api:
+        def __init__(self, error: str | None = None) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.error = error
+
+        def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+            self.calls.append((query, variables))
+            if self.error:
+                raise qw.ApiError(self.error)
+            return {"enqueuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}}
+
+        def __getattr__(self, name: str) -> Any:
+            raise AssertionError(f"enqueue.py must not call {name}")
+
+    def go(self, env: dict[str, str], api: "Enqueue.Api") -> int:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return eq.main(env, api_for=lambda token: api, listed=["app"])
+
+    def test_sends_exactly_the_one_mutation_with_the_checked_head(self) -> None:
+        api = self.Api()
+        self.assertEqual(self.go(dict(self.ENV), api), 0)
+        self.assertEqual(api.calls, [(qw.ENQUEUE_MUTATION, {"id": "PR_kwDOA", "head": HEAD})])
+        self.assertIn("expectedHeadOid: $head", qw.ENQUEUE_MUTATION)
+        # One mutation field in the document, and it is enqueuePullRequest.
+        self.assertEqual(qw.ENQUEUE_MUTATION.count("(input:"), 1)
+        self.assertIn("enqueuePullRequest(input:", qw.ENQUEUE_MUTATION)
+
+    def test_a_refusal_fails_the_leg(self) -> None:
+        api = self.Api("POST /graphql: FORBIDDEN: Resource not accessible by integration")
+        self.assertEqual(self.go(dict(self.ENV), api), 1)
+
+    def test_hostile_or_unlisted_inputs_send_nothing(self) -> None:
+        for key, value in [("REPO", "other"), ("REPO", "../app"), ("OWNER", "a b"), ("NUMBER", "0"),
+                           ("NUMBER", "7;x"), ("PR_ID", "MDQ6VXNlcjE="), ("HEAD", "1" * 39), ("HEAD", "G" * 40),
+                           ("GH_TOKEN", "")]:
+            api = self.Api()
+            env = dict(self.ENV, **{key: value})
+            self.assertEqual(self.go(env, api), 1, (key, value))
+            self.assertEqual(api.calls, [], (key, value))
+
+    def test_the_real_repos_txt_is_the_allow_list(self) -> None:
+        self.assertEqual(eq.check(dict(self.ENV, REPO="district-assurance"), qw.load_repo_list())[0],
+                         "octo/district-assurance")
 
 
 class Discovery(unittest.TestCase):
@@ -609,25 +709,62 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("secrets: inherit", text)
         self.assertIn("cron: '*/5 * * * *'", text)
 
+    @staticmethod
+    def mints(text: str) -> list[tuple[str, str, list[str]]]:
+        """(job, step id, sorted permission lines) of every App token mint, in order."""
+        found: list[tuple[str, str, list[str]]] = []
+        job, step_id, perms, inside = "", "", [], False
+        for line in text.splitlines() + ["  end:"]:
+            stripped = line.strip()
+            if inside and (stripped.startswith("- ") or (line.startswith("  ") and not line.startswith("   "))):
+                found.append((job, step_id, sorted(perms)))
+                inside, perms = False, []
+            if line.startswith("  ") and not line.startswith("   ") and stripped.endswith(":"):
+                job = stripped[:-1]
+            if stripped.startswith("- ") or stripped.startswith("id:"):
+                if stripped.startswith("- "):
+                    step_id = ""
+                if stripped.startswith("id:"):
+                    step_id = stripped[3:].strip()
+            if "uses: actions/create-github-app-token@" in stripped:
+                inside = True
+            elif inside and stripped.startswith("permission-"):
+                perms.append(stripped.split("#")[0].strip())
+        return found
+
     def test_token_permissions(self) -> None:
-        """The token asks for exactly what the writes in `Actions` need, and no more."""
+        """Two tokens. The watch job's cannot queue a pull request; the requeue job's is
+        the only one with Contents: write, and only for the one mutation."""
         text = WORKFLOW.read_text()
-        perms = sorted(
-            line.split("#")[0].strip()
-            for line in text.splitlines()
-            if line.strip().startswith("permission-")
-        )
-        self.assertEqual(
-            perms,
-            [
+        self.assertEqual(self.mints(text), [
+            ("watch", "app", [
                 "permission-actions: read",
                 "permission-checks: read",
                 "permission-contents: read",
-                "permission-merge-queues: write",
                 "permission-metadata: read",
                 "permission-pull-requests: write",
-            ],
-        )
+            ]),
+            ("requeue", "requeue-token", [
+                "permission-contents: write",
+                "permission-merge-queues: write",
+                "permission-pull-requests: write",
+            ]),
+        ])
+        self.assertEqual(text.count("permission-contents: write"), 1)
+
+    def test_the_write_token_is_used_by_the_one_mutation_step_alone(self) -> None:
+        text = WORKFLOW.read_text()
+        requeue = text[text.index("\n  requeue:\n"):]
+        # Its token reaches exactly one step, and that step runs enqueue.py and nothing else.
+        self.assertEqual(text.count("steps.requeue-token.outputs.token"), 1)
+        step = requeue[requeue.index("steps.requeue-token.outputs.token"):]
+        self.assertEqual([x.strip() for x in step.splitlines() if x.strip().startswith("run:")],
+                         ["run: python3 -I -B .github/queue-watcher/enqueue.py"])
+        self.assertEqual(step.count("- name:"), 0)  # the last step of the job
+        # Scoped to the one repository of the planned pull request, after the plan exists.
+        self.assertIn("repositories: ${{ matrix.repo }}", requeue)
+        self.assertIn("include: ${{ fromJSON(needs.watch.outputs.requeue) }}", requeue)
+        self.assertIn("needs.watch.outputs.requeue != '[]'", requeue)
 
 
 if __name__ == "__main__":
