@@ -1,0 +1,97 @@
+name: Queue watcher
+
+# Every 5 minutes: puts a pull request back in its repository's merge queue after a
+# removal that was not its own fault (a timeout, or a job GitHub cancelled before any
+# runner picked it up), once per head commit and only on an approval given after the last
+# push; labels and comments once on a real failure. The code, its modules and the rules
+# are in `.github/queue-watcher/` (README.md there). No repository needs a caller: the
+# run covers the repositories in `.github/queue-watcher/repos.txt`, and the App token is
+# scoped to exactly those.
+#
+# OFF until the App exists. The job runs only when the repository variable
+# QUEUE_WATCHER_CLIENT_ID is set. It also needs the Actions secret
+# QUEUE_WATCHER_PRIVATE_KEY (the App's private key, never printed).
+#
+# Dry run (log every intended action, change nothing):
+# - workflow_dispatch: the `dry_run` input, on by default;
+# - any run: the repository variable QUEUE_WATCHER_DRY_RUN, `all` or a comma-separated
+#   list of modules. It wins over a dispatch with `dry_run` off.
+# The variable QUEUE_WATCHER_MODULES picks the modules (default `requeue`).
+#
+# Never approves, merges, pushes, edits code or touches a secret other than its own key.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log the intended actions and change nothing
+        type: boolean
+        default: true
+
+# Nothing for the GITHUB_TOKEN beyond reading this repository: every API call uses the
+# App's installation token.
+permissions: {}
+
+# One pass at a time; a pass that is still running when the next is due finishes first.
+concurrency:
+  group: queue-watcher
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: watch
+    if: vars.QUEUE_WATCHER_CLIENT_ID != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # check out the watcher's code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/queue-watcher
+
+      # The repositories the token may reach: repos.txt, which the weekly self-check
+      # compares with the organization's repositories that have a merge queue.
+      - name: Read repos.txt
+        id: repos
+        run: |
+          set -euo pipefail
+          list=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' .github/queue-watcher/repos.txt | grep -v '^$' | paste -sd, -)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
+      # Scoped to those repositories and to exactly what the watcher uses; revoked when
+      # the job ends.
+      - name: Mint the App token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.QUEUE_WATCHER_CLIENT_ID }}
+          private-key: ${{ secrets.QUEUE_WATCHER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.repos.outputs.list }}
+          permission-pull-requests: write # comments, labels, the merge queue mutation
+          permission-contents: read # CODEOWNERS
+          permission-checks: read # check runs and check suites of a commit
+          permission-actions: read # merge-group workflow runs and their jobs
+          permission-metadata: read # branch rules, collaborator permission
+
+      - name: Self-test
+        run: python3 -I -B -m unittest discover -s .github/queue-watcher -t .github/queue-watcher
+
+      - name: Watch the queues
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          DISPATCH_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          VAR_DRY_RUN: ${{ vars.QUEUE_WATCHER_DRY_RUN }}
+          QUEUE_WATCHER_MODULES: ${{ vars.QUEUE_WATCHER_MODULES }}
+        run: |
+          set -euo pipefail
+          if [ "$DISPATCH_DRY_RUN" = "true" ]; then
+            export QUEUE_WATCHER_DRY_RUN=all
+          else
+            export QUEUE_WATCHER_DRY_RUN="$VAR_DRY_RUN"
+          fi
+          python3 -I -B .github/queue-watcher/queue_watcher.py

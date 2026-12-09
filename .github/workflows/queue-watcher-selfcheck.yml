@@ -1,0 +1,45 @@
+name: Queue watcher self-check
+
+# Weekly: is the queue watcher (queue-watcher.yml) still active, with a successful
+# scheduled run in the last hour, and does `.github/queue-watcher/repos.txt` still match
+# the organization's public repositories with a merge queue? If not, this opens an issue
+# here (or comments on the open one) and fails; when all is well, it closes the issue.
+# Code: selfcheck.py.
+#
+# Its blind spot: GitHub disables every schedule of a public repository after 60 days
+# without activity, this one with the watcher, so this check cannot report that case.
+# A check from another, busier repository covers it (`.github/queue-watcher/README.md`).
+on:
+  schedule:
+    - cron: '23 8 * * 1' # Monday 08:23 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+# One run at a time, so a scheduled and a dispatched run never both open the issue.
+concurrency:
+  group: queue-watcher-selfcheck
+  cancel-in-progress: false
+
+# Runs even while the watcher is off: before it was ever set up it passes quietly, and
+# after that a missing QUEUE_WATCHER_CLIENT_ID is reported like any other stop.
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # check out the script
+      actions: read # the watcher workflow's state and runs
+      issues: write # open, update or close the one self-check issue here
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/queue-watcher
+
+      - name: Check the watcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIENT_ID_SET: ${{ vars.QUEUE_WATCHER_CLIENT_ID != '' && '1' || '' }}
+        run: python3 -I -B .github/queue-watcher/selfcheck.py
