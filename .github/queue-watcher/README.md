@@ -29,11 +29,6 @@ Its only writes are: a comment, creating one of its own labels in a repository a
 it to or removing it from a pull request, and putting a pull request in the merge queue (`Actions` in `queue_watcher.py` is the complete list;
 `enqueue.py` sends the one mutation).
 
-Tag creation is admin-only on 10 repositories; on district-assurance, district-core-rust,
-district-core-swift, district-linux, district-windows and homebrew-tap it is unrestricted,
-because GitHub Actions cannot be a repository-level ruleset bypass actor and organization
-rulesets need GitHub Team. Revisit this if the plan changes.
-
 ## App permissions
 
 The App holds Contents: write because GitHub refuses `enqueuePullRequest` (and
