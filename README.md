@@ -71,8 +71,9 @@ This repository's own workflows:
   checks that the queue watcher is still running and still covers the right repositories,
   and opens an issue here when it is not.
 - [public-hygiene-sweep.yml](.github/workflows/public-hygiene-sweep.yml): weekly, the same
-  rules as the public hygiene check over the last week of text in every public repository,
-  reported privately. Off until the organization turns it on.
+  rules as the public hygiene check over the last eight days of text, and the earlier
+  revisions of recent issues and pull requests, in every public repository that is not
+  archived, reported privately. Off until the organization turns it on.
 
 ## This repository is public
 

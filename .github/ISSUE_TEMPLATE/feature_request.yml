@@ -12,6 +12,10 @@ body:
     attributes:
       value: |
         Please search this repository's existing issues first, and check its README and roadmap if it has one: planned work may already have an issue.
+
+        ⛔ **Do not report a security vulnerability here.** Report it privately through this repository's **Security** tab, **Report a vulnerability**, instead; see [SECURITY.md](https://github.com/distronode-corporation/.github/blob/main/SECURITY.md).
+
+        ⚠️ **Nothing you write here is private.** Never include real customer data, a real phone number, a card number, a key, a token or a password.
   - type: textarea
     id: need
     attributes:

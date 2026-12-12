@@ -10,7 +10,8 @@ Please report privately, not in a public issue, discussion or pull request.
 
 - **Preferred:** GitHub's private vulnerability reporting. Open the affected repository's
   **Security** tab and choose **Report a vulnerability**, or go to
-  `https://github.com/distronode-corporation/<repository>/security/advisories/new`.
+  `https://github.com/distronode-corporation/REPOSITORY/security/advisories/new`, with
+  `REPOSITORY` replaced by the affected repository's name.
 - **Fallback:** email **opensource@distronode.com** if you cannot use GitHub.
 
 Include which repository and version, what you did, what happened, and what you expected. A

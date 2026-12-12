@@ -16,7 +16,7 @@
 
 - [ ] The repository's lint, type and test checks pass locally
 - [ ] New behaviour has tests; a bug fix has a test that fails without it
-- [ ] No em dash added anywhere
+- [ ] No em or en dash added anywhere
 
 ## Docs and changelog
 

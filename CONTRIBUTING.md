@@ -38,13 +38,14 @@ How a change is reviewed and accepted, who holds which role and how a release is
   commit. An automated AI reviewer (cubic or CodeRabbit) also reads it first.
 - If the repository has a CHANGELOG.md, add a line under "Unreleased".
 
-By contributing you agree that your contribution is licensed under the repository's licence
-(Apache-2.0 for nearly every project here; its LICENSE file says), as section 5 of the Apache
-License describes. There is no contributor licence agreement and no sign-off requirement.
+By contributing you agree that your contribution is licensed under the repository's own
+licence, as its LICENSE file states. For the Apache-2.0 projects, which are nearly all of
+them, that is what section 5 of the Apache License describes. There is no contributor licence
+agreement and no sign-off requirement.
 
 ## Questions and bugs
 
-Open an issue in the repository, through the bug report or feature request form; see
+Open an issue in the repository, through the issue form it offers; see
 [SUPPORT.md](https://github.com/distronode-corporation/.github/blob/main/SUPPORT.md). For a
 bug, say what you ran (the version or commit, and your platform), what happened and what you
 expected. Issues and their answers stay public, so the same rule as for code applies: no real
