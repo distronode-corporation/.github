@@ -9,7 +9,7 @@ blank_issues_enabled: false
 contact_links:
   - name: 🔒 Security report
     url: https://github.com/distronode-corporation/.github/blob/main/SECURITY.md
-    about: Please do not open a public issue for a vulnerability. Report it privately through this repository's Security tab, Report a vulnerability, as SECURITY.md describes.
+    about: Please do not open a public issue for a vulnerability. Report it privately as this repository's own SECURITY.md describes, usually through its Security tab. This link is the organization's policy, for a repository with none of its own.
   - name: 💬 Questions and ideas
     url: https://github.com/distronode-corporation/.github/discussions
     about: Ask a question or share an idea in the organization's Discussions.
