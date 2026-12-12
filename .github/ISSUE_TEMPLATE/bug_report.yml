@@ -1,0 +1,64 @@
+# SPDX-FileCopyrightText: Distronode Corporation
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The organization's default bug report form, used by every repository that has no
+# .github/ISSUE_TEMPLATE folder of its own.
+name: 🐞 Bug report
+description: Report a reproducible bug (not a question or a feature request).
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before you start, please search this repository's existing issues:** it may already be reported or fixed.
+
+        ⛔ **Do not report a security vulnerability here.** Report it privately as this repository's SECURITY.md describes, usually through its **Security** tab, **Report a vulnerability**. A repository with no SECURITY.md of its own uses the [organization's](https://github.com/distronode-corporation/.github/blob/main/SECURITY.md).
+
+        ⚠️ **Nothing you paste here is private.** Never paste real customer data, a real phone number, a card number, a key, a token or a password. Use placeholder values instead.
+  - type: checkboxes
+    id: prechecks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I've searched existing issues and this isn't a duplicate.
+          required: true
+        - label: I'm on the latest release or a build of the default branch.
+          required: true
+        - label: This is not a security vulnerability, and I've removed any real data, key or secret from everything I'm pasting.
+          required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What's the bug?
+      description: What happened, and what did you expect instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What you did, step by step, so a maintainer can reproduce it. A failing test or a minimal example is best.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: The release you are on, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Your operating system and version, and the runtime or device if it matters.
+      placeholder: macOS 26.1 on Apple silicon
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output
+      description: The error message or log output. Optional, but it usually decides the issue. Read it before pasting.
+      render: text

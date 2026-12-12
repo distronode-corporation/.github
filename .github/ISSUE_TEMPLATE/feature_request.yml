@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: Distronode Corporation
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The organization's default feature request form, used by every repository that has no
+# .github/ISSUE_TEMPLATE folder of its own.
+name: 💡 Feature request
+description: Ask for something this project does not do yet.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search this repository's existing issues first, and check its README and roadmap if it has one: planned work may already have an issue.
+
+        ⛔ **Do not report a security vulnerability here.** Report it privately as this repository's SECURITY.md describes, usually through its **Security** tab, **Report a vulnerability**. A repository with no SECURITY.md of its own uses the [organization's](https://github.com/distronode-corporation/.github/blob/main/SECURITY.md).
+
+        ⚠️ **Nothing you write here is private.** Never include real customer data, a real phone number, a card number, a key, a token or a password.
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you need, and why?
+      description: The problem you have, not only the solution you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What you do today
+      description: How you work around it now, if you do.
