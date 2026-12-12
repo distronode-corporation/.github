@@ -1,0 +1,60 @@
+# Contributing
+
+Thank you for helping. This is the organization's default guide, used by every repository
+here that has no CONTRIBUTING.md of its own. Where a repository has one, that file is the
+authority for it: its setup, its tests and the checks its CI runs.
+
+How a change is reviewed and accepted, who holds which role and how a release is made is in
+[GOVERNANCE.md](https://github.com/distronode-corporation/.github/blob/main/GOVERNANCE.md).
+
+## Before you start
+
+- **Look for an existing issue.** If there is none, open one for anything bigger than a small
+  fix, so the approach can be agreed before you write the code. Issues labelled
+  `good first issue` are small and well scoped.
+- **Read the repository's README.** It says what the project does, how to build it and how to
+  run its tests.
+
+## Principles
+
+- **New behaviour comes with tests.** A pull request that adds or changes functionality adds
+  tests for it, and a bug fix adds a test that fails without the fix.
+- **Documentation moves with the code.** If you change behaviour the README or other docs
+  describe, change them in the same pull request.
+- **Fail closed.** When a check cannot be completed, refuse rather than guess.
+- **No secrets, no real data.** Never put real customer data, real phone numbers, keys,
+  tokens or secrets in code, tests, issues or pull requests. Use placeholder values (555
+  numbers, `example.test` hosts, values marked "not a secret").
+- **Plain writing.** No em dashes; a colon, a comma or two sentences instead. Many
+  repositories here check this in CI.
+
+## Commits and pull requests
+
+- One change per pull request, with its tests and docs.
+- Run the repository's own checks locally before you push (its README or CI workflow lists
+  them). Every required CI check must pass on the latest commit.
+- Say what changed, why, and how you tested it. The pull request template has the outline.
+- Every review thread must be resolved before a merge, and a code owner approves the final
+  commit. An automated AI reviewer (cubic or CodeRabbit) also reads it first.
+- If the repository has a CHANGELOG.md, add a line under "Unreleased".
+
+By contributing you agree that your contribution is licensed under the repository's licence
+(Apache-2.0 for nearly every project here; its LICENSE file says), as section 5 of the Apache
+License describes. There is no contributor licence agreement and no sign-off requirement.
+
+## Questions and bugs
+
+Open an issue in the repository, through the bug report or feature request form; see
+[SUPPORT.md](https://github.com/distronode-corporation/.github/blob/main/SUPPORT.md). For a
+bug, say what you ran (the version or commit, and your platform), what happened and what you
+expected. Issues and their answers stay public, so the same rule as for code applies: no real
+customer data, phone numbers, keys or secrets.
+
+For anything security-relevant, do not open an issue. See
+[SECURITY.md](https://github.com/distronode-corporation/.github/blob/main/SECURITY.md).
+
+## Code of conduct
+
+Every project here follows the
+[Contributor Covenant](https://github.com/distronode-corporation/.github/blob/main/CODE_OF_CONDUCT.md).
+Report a breach to opensource@distronode.com.

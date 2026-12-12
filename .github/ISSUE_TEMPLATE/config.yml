@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: Distronode Corporation
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# The organization's default issue template settings, used by every repository that has no
+# .github/ISSUE_TEMPLATE folder of its own. No blank issues: everything goes through the Bug
+# report or Feature request form, or one of the links below.
+blank_issues_enabled: false
+contact_links:
+  - name: 🔒 Security report
+    url: https://github.com/distronode-corporation/.github/blob/main/SECURITY.md
+    about: Please do not open a public issue for a vulnerability. Report it privately through this repository's Security tab, Report a vulnerability, as SECURITY.md describes.
+  - name: 💬 Questions and ideas
+    url: https://github.com/distronode-corporation/.github/discussions
+    about: Ask a question or share an idea in the organization's Discussions.
+  - name: ✉️ Anything else
+    url: https://github.com/distronode-corporation/.github/blob/main/SUPPORT.md
+    about: Write to opensource@distronode.com. SUPPORT.md says where each kind of request goes.
