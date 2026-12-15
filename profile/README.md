@@ -6,13 +6,11 @@
 
 # Distronode Corporation
 
-*The whole front door, answered in your region.*
-
-**A Canadian telecommunications company.** We provide business phone numbers, calls and texts in
-Canada, the United States and Europe, and we build [District AI](https://www.distronode.com), the
-24/7 receptionist that answers them: it picks up, books the appointment while the caller is on the
-line, and writes up every call. Four independent regional deployments (United States, Canada,
-Europe, Asia-Pacific), each with its own database, and native apps on every platform.
+Distronode Corporation is a federally incorporated Canadian telecommunications company and a CRTC BITS
+licence holder. It provides business phone numbers, calls and texts for growing businesses in Canada, the
+United States and Europe, and builds [District AI](https://www.distronode.com), the receptionist that answers
+them in 44 languages, with bookings, contacts, a helpdesk and native apps on the same line. It publishes where
+every call is handled. Founded in 2026, headquartered in Toronto.
 
 [distronode.com](https://www.distronode.com) · [Try District](https://www.distronode.com/try-district) · [Sovereign portal](https://www.distronode.com/sovereign) · [Open source](https://www.distronode.com/open-source)
 
@@ -31,7 +29,7 @@ None of these needs a District AI account.
 | [**mcp-patchbay**](https://github.com/distronode-corporation/mcp-patchbay) | An MCP server that hosts your other MCP servers and lets the agent switch them on and off mid-session. Confirm servers need a person's yes; deny servers never start. | [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16485/badge)](https://www.bestpractices.dev/projects/16485) [![Release](https://img.shields.io/github/v/release/distronode-corporation/mcp-patchbay?label=release)](https://github.com/distronode-corporation/mcp-patchbay/releases/latest) [![License](https://img.shields.io/github/license/distronode-corporation/mcp-patchbay)](https://github.com/distronode-corporation/mcp-patchbay/blob/main/LICENSE) |
 | [**mcp-frontdesk**](https://github.com/distronode-corporation/mcp-frontdesk) | OAuth 2.1 authorization server and token check for MCP servers. It began as the sign-in layer of our own MCP server. | [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16702/badge)](https://www.bestpractices.dev/projects/16702) [![Release](https://img.shields.io/github/v/release/distronode-corporation/mcp-frontdesk?label=release)](https://github.com/distronode-corporation/mcp-frontdesk/releases/latest) [![License](https://img.shields.io/github/license/distronode-corporation/mcp-frontdesk)](https://github.com/distronode-corporation/mcp-frontdesk/blob/main/LICENSE) |
 | [**bridgewatch**](https://github.com/distronode-corporation/bridgewatch) | Tray monitor for GitLab CI and GitHub Actions on macOS and Linux: one row per push, every downstream pipeline, and whether it actually deployed. | [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15887/badge)](https://www.bestpractices.dev/projects/15887) [![Release](https://img.shields.io/github/v/release/distronode-corporation/bridgewatch?label=release)](https://github.com/distronode-corporation/bridgewatch/releases/latest) [![License](https://img.shields.io/github/license/distronode-corporation/bridgewatch)](https://github.com/distronode-corporation/bridgewatch/blob/main/LICENSE) |
-| [**district-assurance**](https://github.com/distronode-corporation/district-assurance) | An engine for trusted phone calls: verify the caller, file what they confirm, take payment by link, prove every step. Pre-alpha. | [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16957/badge)](https://www.bestpractices.dev/projects/16957) [![Release](https://img.shields.io/github/v/release/distronode-corporation/district-assurance?label=release)](https://github.com/distronode-corporation/district-assurance/releases/latest) [![License](https://img.shields.io/github/license/distronode-corporation/district-assurance)](https://github.com/distronode-corporation/district-assurance/blob/main/LICENSE) |
+| [**district-assurance**](https://github.com/distronode-corporation/district-assurance) | An engine for trusted phone calls: verify the caller, file what they confirm, take payment by link, prove every step. 1.0, stable API. | [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16957/badge)](https://www.bestpractices.dev/projects/16957) [![Release](https://img.shields.io/github/v/release/distronode-corporation/district-assurance?label=release)](https://github.com/distronode-corporation/district-assurance/releases/latest) [![License](https://img.shields.io/github/license/distronode-corporation/district-assurance)](https://github.com/distronode-corporation/district-assurance/blob/main/LICENSE) |
 | [**district-social**](https://github.com/distronode-corporation/district-social) | An open-source engine and CLI that formats, checks and publishes social posts across ten networks. | [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16830/badge)](https://www.bestpractices.dev/projects/16830) [![Release](https://img.shields.io/github/v/release/distronode-corporation/district-social?label=release)](https://github.com/distronode-corporation/district-social/releases/latest) [![License](https://img.shields.io/github/license/distronode-corporation/district-social)](https://github.com/distronode-corporation/district-social/blob/main/LICENSE) |
 
 ### Apps
