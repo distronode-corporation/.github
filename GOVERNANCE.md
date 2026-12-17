@@ -66,10 +66,11 @@ Two rules hold everywhere:
   describe changes those docs in the same pull request. Documentation that no longer matches
   the code is a bug, tracked and fixed like any other.
 
-There is no Developer Certificate of Origin sign-off requirement and no contributor licence
-agreement. By opening a pull request you agree that your contribution is licensed under the
-repository's licence (Apache-2.0 for nearly every project here; the LICENSE file says), as
-section 5 of the Apache License describes.
+There is no contributor licence agreement. A repository asks for a Developer Certificate of
+Origin sign-off (`git commit -s`) only where its own CONTRIBUTING.md says so; most do not. By
+opening a pull request you agree that your contribution is licensed under the repository's
+licence (Apache-2.0 for nearly every project here; the LICENSE file says), as section 5 of the
+Apache License describes.
 
 ## Becoming a contributor or a reviewer
 

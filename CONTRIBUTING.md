@@ -41,7 +41,8 @@ How a change is reviewed and accepted, who holds which role and how a release is
 By contributing you agree that your contribution is licensed under the repository's own
 licence, as its LICENSE file states. For the Apache-2.0 projects, which are nearly all of
 them, that is what section 5 of the Apache License describes. There is no contributor licence
-agreement and no sign-off requirement.
+agreement. A commit sign-off (`git commit -s`) is needed only where the repository's own
+CONTRIBUTING.md asks for one.
 
 ## Questions and bugs
 
