@@ -64,8 +64,9 @@ def fetch(version: str) -> bytes:
 
 
 def _main(argv: list[str]) -> int:
+    config: bytes | None = None
     if len(argv) == 1:
-        version, config = argv[0], b""
+        version = argv[0]
     elif len(argv) == 3 and argv[1] == "--source":
         version, config = argv[0], Path(argv[2]).read_bytes()
     else:
@@ -74,7 +75,12 @@ def _main(argv: list[str]) -> int:
     if not VERSION_RE.fullmatch(version):
         print(f"not a gitleaks version: {version!r}", file=sys.stderr)
         return 2
-    text = render(config or fetch(version), version)
+    try:
+        # An explicit source is rendered as given, even empty, and never replaced by a fetch.
+        text = render(config if config is not None else fetch(version), version)
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     OUTPUT.write_text(text, encoding="utf-8")
     print(f"{OUTPUT.name}: {len(text.splitlines()) - 5} rule ids from gitleaks v{version}")
     return 0

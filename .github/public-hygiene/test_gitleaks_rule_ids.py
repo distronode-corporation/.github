@@ -45,12 +45,12 @@ class CommittedList(unittest.TestCase):
         self.assertGreater(len(ids), 100)
         self.assertEqual(ids, sorted(set(ids)))
         for rule_id in ids:
-            self.assertRegex(rule_id, gitleaks_rule_ids.RULE_ID_RE)
+            self.assertIsNotNone(gitleaks_rule_ids.RULE_ID_RE.fullmatch(rule_id), rule_id)
 
     def test_header_names_its_source(self) -> None:
         text = gitleaks_rule_ids.OUTPUT.read_text(encoding="utf-8")
         version = gitleaks_rule_ids.header_version(text)
-        self.assertRegex(version, gitleaks_rule_ids.VERSION_RE)
+        self.assertIsNotNone(gitleaks_rule_ids.VERSION_RE.fullmatch(version), version)
         self.assertIn(f"# source: {gitleaks_rule_ids.SOURCE_URL.format(version=version)}\n", text)
         self.assertRegex(text, r"(?m)^# sha256: [0-9a-f]{64}$")
 
@@ -130,6 +130,14 @@ class Generator(unittest.TestCase):
                 self.assertEqual(gitleaks_rule_ids._main(["8.0.2"]), 0)
             fetch.assert_called_once_with("8.0.2")
             self.assertEqual(gitleaks_rule_ids.header_version(out.read_text(encoding="utf-8")), "8.0.2")
+            # An empty or rule-less source is refused, and never replaced by a fetch.
+            empty = Path(tmp) / "empty.toml"
+            empty.write_bytes(b"")
+            before = out.read_bytes()
+            with mock.patch.object(gitleaks_rule_ids, "OUTPUT", out), mock.patch.object(gitleaks_rule_ids, "fetch") as fetch, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gitleaks_rule_ids._main(["8.0.3", "--source", str(empty)]), 2)
+            fetch.assert_not_called()
+            self.assertEqual(out.read_bytes(), before)
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(gitleaks_rule_ids._main([]), 2)
             self.assertEqual(gitleaks_rule_ids._main(["main"]), 2)
