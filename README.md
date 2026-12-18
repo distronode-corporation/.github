@@ -61,7 +61,8 @@ This repository's own workflows:
   em or en dashes, workflow analysis with zizmor, a secret scan of the history with
   gitleaks, the unit tests of the shared checks, and the public hygiene caller's pin.
 - [dco.yml](.github/workflows/dco.yml): on every pull request, checks that each commit it
-  adds carries its author's Developer Certificate of Origin sign-off (see CONTRIBUTING.md).
+  adds carries its author's Developer Certificate of Origin sign-off; Dependabot's commits in
+  its own pull requests and GitHub's "Update branch" merges are exempt (see CONTRIBUTING.md).
 - [scorecard.yml](.github/workflows/scorecard.yml): the OpenSSF Scorecard for this
   repository, weekly and on every push to main, published to code scanning and the public
   Scorecard API.

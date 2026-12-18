@@ -54,23 +54,24 @@ trailer at the end of the commit message naming the commit's author:
 Signed-off-by: Your Name <you@example.com>
 ```
 
-The sign-off must match the commit author's name and email exactly. A plain `git commit -s`
-(or `--signoff`) writes it from your git `user.name` and `user.email`, so it matches when those
-are the author's; when they differ (a laptop's default address, say), the `dco` check fails.
-Each repository's `DCO` check lists any commit without a matching sign-off, and a pull request
-cannot merge until it passes.
+The sign-off must match the commit author's name and email exactly, apart from letter case.
+A plain `git commit -s` (or `--signoff`) writes it from your git `user.name` and `user.email`,
+so it matches when those are the author's; when they differ (a laptop's default address,
+say), the `dco` check fails. Each repository's `DCO` check lists any commit without a
+matching sign-off, and a pull request cannot merge until it passes.
 
 To fix your own commits, first set `user.name` and `user.email` to the name and address you
 want on them, then:
 
-- **The last commit:** `git commit --amend --no-edit -s --reset-author`, then
+- **The last commit:** `git commit --amend --no-edit --allow-empty -s --reset-author`, then
   `git push --force-with-lease`.
-- **Several commits:** `git rebase --exec 'git commit --amend --no-edit -s --reset-author'
-  origin/main` (use the pull request's base branch), check the result, then
-  `git push --force-with-lease`. When the author is already right, `git rebase --signoff
-  origin/main` is enough. A rebase leaves out merge commits, so a change made only inside a
-  merge commit is dropped; a plain GitHub "Update branch" merge needs no sign-off and is
-  skipped by the check.
+- **Several commits, all of them yours:**
+  `git rebase --exec 'git commit --amend --no-edit --allow-empty -s --reset-author' origin/main`
+  (use the pull request's base branch), check the result, then `git push --force-with-lease`.
+  The rebase resets the author of every commit it replays, so never run it over someone
+  else's commit. When the authors are already right, `git rebase --signoff origin/main` is
+  enough. A rebase leaves out merge commits, so a change made only inside a merge commit is
+  dropped; a plain GitHub "Update branch" merge needs no sign-off and is skipped by the check.
 
 Only the commit's author can sign it off. If a pull request carries someone else's commit
 without a sign-off, ask them to add one rather than adding your own. Dependabot's commits in

@@ -123,11 +123,11 @@ what counts as a vulnerability there. The process is the same in every repositor
    versions it affects. You are kept informed in the private advisory or by email.
 4. **Fix or mitigation** within 30 days of the report, for a confirmed vulnerability: a fix
    is developed privately where the report is still undisclosed, with a test that fails
-   without it, and released as a new version. Where a fix needs longer, a mitigation (a configuration
-   change, a workaround or published guidance) is released within the 30 days, and the
-   reporter is told when the fix will follow. Only the latest release is supported, so fixes
-   go into a new release rather than being backported, unless a repository's SECURITY.md says
-   otherwise.
+   without it, and released as a new version. Where a fix needs longer, a mitigation (a
+   configuration change, a workaround or guidance) is made available within the 30 days
+   without the vulnerability's details, and the reporter is told when the fix will follow.
+   Only the latest release is supported, so fixes go into a new release rather than being
+   backported, unless a repository's SECURITY.md says otherwise.
 5. **Disclosure**: a GitHub security advisory for the repository once the fix is released, and
    an entry in the CHANGELOG.
 
