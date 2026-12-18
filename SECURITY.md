@@ -32,10 +32,11 @@ The process is the same in every repository here (the organization's
 2. **Assessment** within 7 days, against the repository's SECURITY.md and, where it has one,
    its security model: whether it is in scope, how bad it is, and which versions it affects.
    You are kept informed in the private advisory or by email.
-3. **Fix or mitigation** within 30 days of the report, for a confirmed vulnerability:
-   developed privately while the report is undisclosed, with a test that fails without it,
-   and released as a new version. Where a fix needs longer, a mitigation is published
-   within the 30 days and you are told when the fix will follow.
+3. **Fix or mitigation** within 30 days of the report, for a confirmed vulnerability: a
+   fix is developed privately while the report is undisclosed, with a test that fails
+   without it, and released as a new version. Where a fix needs longer, a mitigation (a
+   configuration change, a workaround or published guidance) is published within the 30
+   days and you are told when the fix will follow.
 4. **Disclosure**: a GitHub security advisory for the repository once the fix is released,
    and an entry in its CHANGELOG.
 5. **Credit**: the reporter is named in the advisory and in the changelog entry, unless they

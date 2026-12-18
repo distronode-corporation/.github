@@ -56,7 +56,7 @@ Signed-off-by: Your Name <you@example.com>
 
 `git commit -s` (or `--signoff`) adds it from your git `user.name` and `user.email`, so set
 those to the name and address you author the commit under: the check compares the sign-off's
-address with the author's. Each repository's `DCO` check lists any commit without one, and a
+name and address with the author's. Each repository's `DCO` check lists any commit without one, and a
 pull request cannot merge until it passes.
 
 To fix a missing sign-off:
