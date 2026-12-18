@@ -41,8 +41,37 @@ How a change is reviewed and accepted, who holds which role and how a release is
 By contributing you agree that your contribution is licensed under the repository's own
 licence, as its LICENSE file states. For the Apache-2.0 projects, which are nearly all of
 them, that is what section 5 of the Apache License describes. There is no contributor licence
-agreement. A commit sign-off (`git commit -s`) is needed only where the repository's own
-CONTRIBUTING.md asks for one.
+agreement.
+
+## Sign-off (Developer Certificate of Origin)
+
+Every commit in a pull request must be signed off. The sign-off is your statement, under the
+[Developer Certificate of Origin 1.1](https://developercertificate.org/), that you wrote the
+change or otherwise have the right to submit it under the repository's licence. It is a
+trailer at the end of the commit message naming the commit's author:
+
+```text
+Signed-off-by: Your Name <you@example.com>
+```
+
+`git commit -s` (or `--signoff`) adds it from your git `user.name` and `user.email`, so set
+those to the name and address you author the commit under: the check compares the sign-off's
+address with the author's. Each repository's `DCO` check lists any commit without one, and a
+pull request cannot merge until it passes.
+
+To fix a missing sign-off:
+
+- **The last commit:** `git commit --amend --no-edit -s`, then `git push --force-with-lease`.
+- **Several commits:** `git rebase --signoff origin/main` (use the repository's default
+  branch), check the result, then `git push --force-with-lease`. The rebase leaves out merge
+  commits, so a change made only inside a merge commit is dropped; a plain GitHub "Update
+  branch" merge needs no sign-off and is skipped by the check.
+
+Only the commit's author can sign it off. If a pull request carries someone else's commit
+without a sign-off, ask them to add one rather than adding your own. Dependabot's commits in
+its own pull requests are exempt, and a commit made in GitHub's web editor is signed off by
+GitHub. Like the DCO itself, the check reads the identities recorded in the commits; it
+records a statement, it does not prove one. Earlier history is not rewritten.
 
 ## Questions and bugs
 
