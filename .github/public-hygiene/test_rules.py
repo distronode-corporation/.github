@@ -115,6 +115,10 @@ CASES: dict[str, tuple[list[str], list[str]]] = {
             "The key lives in 1Password as STORE_SIGNING_KEY",
             "The source of truth is Secret Manager `booking-zz-env`.",
             "It reads the `booking-zz-env` secret at boot.",
+            # A name in the shape of a gitleaks rule id, but not one, is still a name.
+            "detected Stripe access token-like secret (rule: stripe-zz-access-token)",
+            "It reads the `relay-zz-token` secret at boot.",
+            "Secret Manager holds `slack-bot-token` and `relay-zz-token`.",
         ],
         [
             "GSM-7 encoding counts 160 characters per SMS segment.",
@@ -126,6 +130,10 @@ CASES: dict[str, tuple[list[str], list[str]]] = {
             "GSM\r\n\r\nAPI_KEY is unrelated, in a CRLF body.",
             "Uses forward-secret key exchange.",
             "Set the environment variables first.",
+            # gitleaks' default rule ids, as a review bot quotes a gitleaks finding.
+            "detected Stripe access token-like secret (rule: stripe-access-token)",
+            "gitleaks: `slack-bot-token` matched; the secret is a test fixture.",
+            "Secret Manager is not where `github-app-token` comes from; it is a gitleaks rule.",
         ],
     ),
     "secret-name-list": (
