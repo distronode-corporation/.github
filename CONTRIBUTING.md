@@ -65,14 +65,16 @@ want on them, then:
 
 - **The last commit:** `git commit --amend --no-edit --allow-empty -s --reset-author`, then
   `git push --force-with-lease`.
-- **Several commits, all of them yours:**
-  `git rebase --exec 'git commit --amend --no-edit --allow-empty -s --reset-author' <base>`,
-  where `<base>` is the base commit the failed check prints, check the result, then
-  `git push --force-with-lease`. The rebase resets the author of every commit it replays,
-  so never run it over someone else's commit. When the authors are already right,
-  `git rebase --signoff <base>` is enough. A rebase leaves out merge commits, so a change made
-  only inside a merge commit is dropped; a plain GitHub "Update branch" merge needs no sign-off
-  and is skipped by the check.
+- **Several commits, all of them yours:** where `<base>` is the base commit the failed check
+  prints, run `git fetch --unshallow` first if your clone is shallow, then
+  `git fetch https://github.com/distronode-corporation/<repository>.git <base>` and
+  `git rebase --reapply-cherry-picks --exec 'git commit --amend --no-edit --allow-empty -s --reset-author' <base>`,
+  check the result, then `git push --force-with-lease`. The rebase keeps a commit whose patch
+  also appears upstream, and resets the author of every commit it replays, so never run it
+  over someone else's commit. When the authors are already right,
+  `git rebase --reapply-cherry-picks --signoff <base>` is enough. A rebase leaves out merge
+  commits, so a change made only inside a merge commit is dropped; a plain GitHub "Update
+  branch" merge needs no sign-off and is skipped by the check.
 
 Only the commit's author can sign it off. If a pull request carries someone else's commit
 without a sign-off, ask them to add one rather than adding your own. Dependabot's commits in
