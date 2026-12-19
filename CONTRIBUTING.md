@@ -63,24 +63,28 @@ matching sign-off, and a pull request cannot merge until it passes.
 To fix your own commits, first set `user.name` and `user.email` to the name and address you
 want on them, then:
 
-- **The last commit:** `git commit --amend --no-edit --allow-empty -s --reset-author`, then
+- **The last commit, when it is the only one without a sign-off:**
+  `git commit --amend --no-edit --allow-empty -s --reset-author`, then
   `git push --force-with-lease`.
 - **Several commits, all of them yours:** where `<base>` is the base commit the failed check
-  prints, run `git fetch --unshallow` first if your clone is shallow, then
-  `git fetch https://github.com/distronode-corporation/<repository>.git <base>` and
-  `git rebase --reapply-cherry-picks --exec 'git commit --amend --no-edit --allow-empty -s --reset-author' <base>`,
-  check the result, then `git push --force-with-lease`. The rebase keeps a commit whose patch
-  also appears upstream, and resets the author of every commit it replays, so never run it
-  over someone else's commit. When the authors are already right,
-  `git rebase --reapply-cherry-picks --signoff <base>` is enough. A rebase leaves out merge
-  commits, so a change made only inside a merge commit is dropped; a plain GitHub "Update
-  branch" merge needs no sign-off and is skipped by the check.
+  prints, and with `<repository>` replaced by the repository's name, run
+  `git fetch https://github.com/distronode-corporation/<repository>.git <base>` (with
+  `--unshallow` after `fetch` if your clone is shallow), then
+  `git rebase --reapply-cherry-picks --empty=keep --exec 'git commit --amend --no-edit --allow-empty -s --reset-author' <base>`,
+  check the result, then `git push --force-with-lease`. The rebase keeps a commit even when
+  its patch is already upstream, and resets the author of every commit it replays, so never
+  run it over someone else's commit. When the authors are already right,
+  `git rebase --reapply-cherry-picks --empty=keep --signoff <base>` is enough. A rebase
+  leaves out merge commits, so a change made only inside a merge commit is dropped; a plain
+  GitHub "Update branch" merge needs no sign-off and is skipped by the check.
 
 Only the commit's author can sign it off. If a pull request carries someone else's commit
 without a sign-off, ask them to add one rather than adding your own. Dependabot's commits in
-its own pull requests are exempt, and a commit made in GitHub's web editor is signed off by
-GitHub. Like the DCO itself, the check reads the identities recorded in the commits; it
-records a statement, it does not prove one. Earlier history is not rewritten.
+its own pull requests are exempt. GitHub signs off a commit made in its web editor only in a
+repository that requires sign-off on web-based commits: the organization and every repository
+in it do, but a fork has its own setting, so a web-editor commit in your fork may need a
+sign-off added as above. Like the DCO itself, the check reads the identities recorded in the
+commits; it records a statement, it does not prove one. Earlier history is not rewritten.
 
 ## Questions and bugs
 
