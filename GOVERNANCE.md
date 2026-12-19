@@ -66,11 +66,21 @@ Two rules hold everywhere:
   describe changes those docs in the same pull request. Documentation that no longer matches
   the code is a bug, tracked and fixed like any other.
 
-There is no contributor licence agreement. A repository asks for a Developer Certificate of
-Origin sign-off (`git commit -s`) only where its own CONTRIBUTING.md says so; most do not. By
-opening a pull request you agree that your contribution is licensed under the repository's
-licence (Apache-2.0 for nearly every project here; the LICENSE file says), as section 5 of the
-Apache License describes.
+There is no contributor licence agreement. By opening a pull request you agree that your
+contribution is licensed under the repository's licence (Apache-2.0 for nearly every project
+here; the LICENSE file says), as section 5 of the Apache License describes.
+
+**Every commit carries a Developer Certificate of Origin sign-off.** With it, the commit's
+author certifies, under the [Developer Certificate of Origin 1.1](https://developercertificate.org/),
+that they wrote the change or otherwise have the right to submit it under the repository's
+licence. The sign-off is a `Signed-off-by: Name <email>` trailer naming the commit's author,
+which `git commit -s` adds. Each repository's `DCO` workflow checks every commit a pull
+request adds, and its `dco` check is a required check of the default branch's ruleset.
+Dependabot's own commits, in pull requests Dependabot opened, are exempt, and so is a merge
+commit that only joins its parents, as GitHub's "Update branch" makes. A commit made in
+GitHub's web editor is signed off by GitHub, because the organization requires it there. How
+to add a missing sign-off is in the organization's
+[CONTRIBUTING.md](https://github.com/distronode-corporation/.github/blob/main/CONTRIBUTING.md#sign-off-developer-certificate-of-origin).
 
 ## Becoming a contributor or a reviewer
 
@@ -107,20 +117,54 @@ what counts as a vulnerability there. The process is the same in every repositor
    **Security** tab, then **Report a vulnerability**. If you cannot use GitHub, email
    **opensource@distronode.com**. Never open a public issue, discussion or pull request for a
    vulnerability.
-2. **Acknowledgement** within a few working days.
-3. **Assessment** against the repository's SECURITY.md and, where it has one, its security
-   model: whether it is in scope, how bad it is, and which versions it affects. You are kept
-   informed in the private advisory or by email.
-4. **Fix**, developed privately where the report is still undisclosed, with a test that fails
-   without it, and released as a new version. Only the latest release is supported, so fixes
-   go into a new release rather than being backported, unless a repository's SECURITY.md says
-   otherwise.
+2. **Acknowledgement** within 2 working days of the report.
+3. **Assessment** within 7 days of the report, against the repository's SECURITY.md and,
+   where it has one, its security model: whether it is in scope, how bad it is, and which
+   versions it affects. You are kept informed in the private advisory or by email.
+4. **Fix or mitigation** within 30 days of the report, for a confirmed vulnerability: a fix
+   is developed privately where the report is still undisclosed, with a test that fails
+   without it, and released as a new version. Where a fix needs longer, a mitigation (a
+   configuration change, a workaround or guidance) is made available within the 30 days
+   without the vulnerability's details, and the reporter is told when the fix will follow.
+   Only the latest release is supported, so fixes go into a new release rather than being
+   backported, unless a repository's SECURITY.md says otherwise.
 5. **Disclosure**: a GitHub security advisory for the repository once the fix is released, and
    an entry in the CHANGELOG.
 
 **Credit.** Distronode credits the reporter of every vulnerability it resolves, in the
 advisory and in the changelog entry for the fix, unless the reporter asks to stay anonymous.
 Tell us in the report how you would like to be named. There is no paid bug bounty.
+
+## Dependencies
+
+A repository's CONTRIBUTING.md (or the document it points to) is where it names its own
+lockfiles and tools; this is the policy they all follow.
+
+- **Selected.** A new dependency needs a reason in its pull request: what it does that the
+  standard library and the existing dependencies do not. Prefer few, maintained, widely used
+  packages with a licence compatible with the repository's own; where a repository has a
+  licence allowlist (cargo-deny, a licence check script), CI enforces it. A new dependency is
+  reviewed by a code owner like any other change.
+- **Obtained.** Only from the ecosystem's public registry (npm, crates.io, Maven Central and
+  Google's Maven, NuGet, the Go module proxy, Swift packages by their Git URL) or a source
+  the repository's build file names explicitly. Versions are pinned and recorded in a
+  committed lockfile (`package-lock.json`, `pnpm-lock.yaml`, `Cargo.lock`,
+  `Package.resolved`, `gradle.lockfile`, `packages.lock.json`, Go's `go.mod` with its
+  `go.sum` checksums) or, for the apps
+  generated by XcodeGen, as exact versions in `project.yml`, so CI and releases install
+  exactly what was reviewed. GitHub Actions are pinned to a full commit SHA, which the
+  organization requires. A tool a workflow downloads is pinned to a version and, where its
+  publisher gives one, checked against its digest.
+- **Tracked.** Dependabot proposes version updates for every ecosystem it can read in a
+  repository, with a cooldown so a release is some days old before it is proposed, and
+  Dependabot security updates are on everywhere. Where it cannot read the manifest (Swift
+  packages pinned in an XcodeGen `project.yml`), a scheduled workflow compares the pins with
+  upstream releases and keeps one issue open listing every pin that is behind. Every update
+  is a pull request that passes the same required checks and code owner review as any other.
+  Most repositories also run GitHub's dependency review on pull requests, and their ecosystem's
+  advisory audit (`npm audit`, cargo-deny, OSV-Scanner, govulncheck) where one exists. A
+  vulnerable dependency is handled under [Vulnerability response](#vulnerability-response).
+- **Removed** when it is no longer used, in the same pull request that stops using it.
 
 ## Releases
 

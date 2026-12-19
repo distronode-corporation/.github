@@ -41,8 +41,50 @@ How a change is reviewed and accepted, who holds which role and how a release is
 By contributing you agree that your contribution is licensed under the repository's own
 licence, as its LICENSE file states. For the Apache-2.0 projects, which are nearly all of
 them, that is what section 5 of the Apache License describes. There is no contributor licence
-agreement. A commit sign-off (`git commit -s`) is needed only where the repository's own
-CONTRIBUTING.md asks for one.
+agreement.
+
+## Sign-off (Developer Certificate of Origin)
+
+Every commit in a pull request must be signed off. The sign-off is your statement, under the
+[Developer Certificate of Origin 1.1](https://developercertificate.org/), that you wrote the
+change or otherwise have the right to submit it under the repository's licence. It is a
+trailer at the end of the commit message naming the commit's author:
+
+```text
+Signed-off-by: Your Name <you@example.com>
+```
+
+The sign-off must match the commit author's name and email exactly, apart from letter case.
+A plain `git commit -s` (or `--signoff`) writes it from your git `user.name` and `user.email`,
+so it matches when those are the author's; when they differ (a laptop's default address,
+say), the `dco` check fails. Each repository's `DCO` check lists any commit without a
+matching sign-off, and a pull request cannot merge until it passes.
+
+To fix your own commits, first set `user.name` and `user.email` to the name and address you
+want on them, then:
+
+- **The last commit, when it is the only one without a sign-off:**
+  `git commit --amend --no-edit --allow-empty -s --reset-author`, then
+  `git push --force-with-lease`.
+- **Several commits, all of them yours:** where `<base>` is the base commit the failed check
+  prints, and with `<repository>` replaced by the repository's name, run
+  `git fetch https://github.com/distronode-corporation/<repository>.git <base>` (with
+  `--unshallow` after `fetch` if your clone is shallow), then
+  `git rebase --reapply-cherry-picks --empty=keep --exec 'git commit --amend --no-edit --allow-empty -s --reset-author' <base>`,
+  check the result, then `git push --force-with-lease`. The rebase keeps a commit even when
+  its patch is already upstream, and resets the author of every commit it replays, so never
+  run it over someone else's commit. When the authors are already right,
+  `git rebase --reapply-cherry-picks --empty=keep --signoff <base>` is enough. A rebase
+  leaves out merge commits, so a change made only inside a merge commit is dropped; a plain
+  GitHub "Update branch" merge needs no sign-off and is skipped by the check.
+
+Only the commit's author can sign it off. If a pull request carries someone else's commit
+without a sign-off, ask them to add one rather than adding your own. Dependabot's commits in
+its own pull requests are exempt. GitHub signs off a commit made in its web editor only in a
+repository that requires sign-off on web-based commits: the organization and every repository
+in it do, but a fork has its own setting, so a web-editor commit in your fork may need a
+sign-off added as above. Like the DCO itself, the check reads the identities recorded in the
+commits; it records a statement, it does not prove one. Earlier history is not rewritten.
 
 ## Questions and bugs
 

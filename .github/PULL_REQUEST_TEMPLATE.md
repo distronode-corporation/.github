@@ -17,6 +17,7 @@
 - [ ] The repository's lint, type and test checks pass locally
 - [ ] New behaviour has tests; a bug fix has a test that fails without it
 - [ ] No em or en dash added anywhere
+- [ ] Every commit is signed off (`git commit -s`; see CONTRIBUTING.md, "Sign-off")
 
 ## Docs and changelog
 
