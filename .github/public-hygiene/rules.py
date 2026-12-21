@@ -630,11 +630,16 @@ CREDENTIAL_HEALTH = (
 # A phrase that needs no credential word: `not verified in production` said of anything is
 # the shape of the notes this rule exists for, and `in prod` (not `on production
 # hardware`) is the operator's phrase.
-# `still live` counts only when the credential is the subject of its own clause ("the old
-# key is still live"): a session, process or connection is "still live" too, often in the
-# same sentence as a key name (worldinmotion#364).
+# `still live` said of a session, process or connection is liveness, not a credential's
+# state, even with a key name close by (worldinmotion#364). Only the noun that `still
+# live` is said of is checked, so "the key that leaked is still live" still counts.
 STILL_LIVE = _c(r"\bstill\s++live\b", IC)
-_CLAUSE_BREAK = _c(r"[.;:,!?()\n]|\b(?:while|when|whereas|if|because|but|and|or|after|before|since|until|as|so|that|which|who)\b", IC)
+_LIVENESS_SUBJECT = _c(
+    r"\b(?:sessions?|process(?:es)?|original|replacement|connections?|sockets?|servers?|instances?"
+    r"|workers?|agents?|peers?|streams?|calls?|subscriptions?|daemons?|loops?|containers?|pods?|runners?)"
+    r"\s++(?:(?:is|was|are|were|remains?|remained|stays?|stayed)\s++)?$",
+    IC,
+)
 CREDENTIAL_HEALTH_ALONE = _c(r"\b" + _NEG + r"\s++(?:yet\s++)?(?:been\s++)?(?:verified|tested)\s++in\s++prod(?:uction)?\b", IC)
 
 
@@ -647,9 +652,10 @@ def _find_credential_health(text: str) -> Iterator[tuple[int, int]]:
             if CREDENTIAL_WORD.search(window) or any(True for _ in _secret_names(window)):
                 yield m.start(), m.end()
     for m in STILL_LIVE.finditer(text):
-        before = text[max(0, m.start() - 80):m.start()]
-        subject = _CLAUSE_BREAK.split(before)[-1]
-        if CREDENTIAL_WORD.search(subject) or any(True for _ in _secret_names(subject)):
+        if _LIVENESS_SUBJECT.search(text, max(0, m.start() - 40), m.start()):
+            continue
+        window = _window(text, m, 40, 20)
+        if CREDENTIAL_WORD.search(window) or any(True for _ in _secret_names(window)):
             yield m.start(), m.end()
 
 
