@@ -652,20 +652,33 @@ _OWNED_BY_CREDENTIAL = _c(
 )
 
 
-def _credential_spans(text: str, lo: int, hi: int) -> list[tuple[int, int]]:
-    """Credential words and secret-like names that overlap text[lo:hi], matched on the whole
-    text so a name keeps its real boundaries (a slice can turn an excluded public name into a
-    secret-like suffix)."""
-    spans = [(m.start(), m.end()) for m in CREDENTIAL_WORD.finditer(text) if m.start() < hi and m.end() > lo]
-    spans += [(m.start(), m.end()) for m in _secret_names(text) if m.start() < hi and m.end() > lo]
-    return spans
+class _CredentialSpans:
+    """Credential words and secret-like names in a text, matched once on the whole text so a
+    name keeps its real boundaries (a slice can turn an excluded public name into a
+    secret-like suffix). Each matcher's matches do not overlap, so their starts and ends are
+    both sorted, and the matches overlapping a range are found by bisection."""
+
+    def __init__(self, text: str) -> None:
+        self._sets = [
+            [(m.start(), m.end()) for m in CREDENTIAL_WORD.finditer(text)],
+            [(m.start(), m.end()) for m in _secret_names(text)],
+        ]
+        self._ends = [[end for _, end in spans] for spans in self._sets]
+
+    def overlapping(self, lo: int, hi: int) -> list[tuple[int, int]]:
+        found = []
+        for spans, ends in zip(self._sets, self._ends):
+            first = bisect.bisect_right(ends, lo)
+            last = bisect.bisect_left(spans, (hi, 0), first)
+            found += spans[first:last]
+        return found
 
 
-def _credential_owns(text: str, lo: int, subject_start: int) -> bool:
+def _credential_owns(text: str, spans: _CredentialSpans, lo: int, subject_start: int) -> bool:
     """Some credential in text[lo:subject_start] has the liveness noun as its prepositional object."""
     return any(
         start >= lo and end <= subject_start and _OWNED_BY_CREDENTIAL.match(text, end, subject_start) is not None
-        for start, end in _credential_spans(text, lo, subject_start)
+        for start, end in spans.overlapping(lo, subject_start)
     )
 
 
@@ -680,12 +693,15 @@ def _find_credential_health(text: str) -> Iterator[tuple[int, int]]:
             window = _window(text, m, 40, 20)
             if CREDENTIAL_WORD.search(window) or any(True for _ in _secret_names(window)):
                 yield m.start(), m.end()
+    spans: _CredentialSpans | None = None
     for m in STILL_LIVE.finditer(text):
+        if spans is None:
+            spans = _CredentialSpans(text)
         lo = max(0, m.start() - 40)
         subject = _LIVENESS_SUBJECT.search(text, lo, m.start())
-        if subject is not None and not _credential_owns(text, lo, subject.start()):
+        if subject is not None and not _credential_owns(text, spans, lo, subject.start()):
             continue
-        if _credential_spans(text, lo, m.end() + 20):
+        if spans.overlapping(lo, m.end() + 20):
             yield m.start(), m.end()
 
 
