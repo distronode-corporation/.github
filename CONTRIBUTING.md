@@ -11,9 +11,21 @@ How a change is reviewed and accepted, who holds which role and how a release is
 
 - **Look for an existing issue.** If there is none, open one for anything bigger than a small
   fix, so the approach can be agreed before you write the code. Issues labelled
-  `good first issue` are small and well scoped.
+  `good first issue` are small and well scoped; `help wanted` issues are bigger but well
+  defined.
+- **Claim an issue before you start.** Comment on it, so two people do not do the same work;
+  a maintainer will assign it to you.
 - **Read the repository's README.** It says what the project does, how to build it and how to
   run its tests.
+
+## What to expect
+
+Unless a repository's own CONTRIBUTING.md says otherwise, a maintainer gives a first reply to a
+new issue or pull request within 5 calendar days, and reviews a pull request again within 5
+calendar days of each push that answers the review. Our target for both is 2 business days. If
+you have heard nothing after 5 days, a comment on the thread is welcome. Security reports
+follow the separate times in
+[SECURITY.md](https://github.com/distronode-corporation/.github/blob/main/SECURITY.md).
 
 ## Principles
 
