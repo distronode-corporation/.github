@@ -702,7 +702,8 @@ class Limits(unittest.TestCase):
         units = ("a-", "a.", ".", "eyJa.", "A_", "a@", "a://b@", "1.", "x@y.", "1-", "i-0", "sk-a",
                  "kubectl -n ", "-n kubectl ", "kubectl --context=a ", "a/", "a's ", "a#1 ",
                  "--password ", "password: |\n ", "define('password', ", "ConvertTo-SecureString -Force ",
-                 "password='a ", "password='''", "user:pass@ ", "a:ab@ ", "https://user:pass@ ", "opensource+x@ ")
+                 "password='a ", "password='''", "user:pass@ ", "a:ab@ ", "https://user:pass@ ", "opensource+x@ ",
+                 "The token for the server is still live. ")
         shapes = [(unit * (65536 // len(unit) + 1))[:65536] for unit in units]
         # A keyword, then a long run of whitespace: adjacent `\s*` once backtracked.
         shapes += [(kw + ws * 65536)[:65536] for kw in ("gitlab", "project number", "gcloud iam") for ws in (" ", "\n")]
