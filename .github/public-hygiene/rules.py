@@ -643,9 +643,14 @@ _LIVENESS_SUBJECT = _c(
 # The clause that ends at a liveness noun: what follows the last sentence or clause break,
 # or the last subordinating word ("while the agent was still live"). A credential anywhere in
 # that clause before the noun ("the token for the server", "the token copied to the old
-# server") makes the credential what is still live.
+# server") makes the credential what is still live. A word joined by a hyphen is a modifier
+# ("the after-hours server"), not a clause; neither is `so many`, `as well as` nor `such as`. A comma
+# before `and`, `or`, `but`, `so` or `yet` starts a new clause ("we rotated the token, and the
+# server is still live").
 _CLAUSE_BREAK = _c(
-    r"[.;:!?\n]|\b(?:while|when|whenever|because|since|although|though|after|before|until|unless|if|but|so|whereas|once)\b",
+    r"[.;:!?\n]|,\s*+(?:and|or|but|so|yet)\b"
+    r"|(?<![\w-])(?:while|when|whenever|because|since|although|though|after|before|until|unless|if|but|whereas|once"
+    r"|so(?!\s++(?:many|much|few|little|far)\b)|(?<!well\s)(?<!such\s)as(?!\s++(?:well|much|many|far)\b))(?![\w-])",
     IC,
 )
 
