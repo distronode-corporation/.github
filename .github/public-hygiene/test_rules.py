@@ -170,6 +170,9 @@ CASES: dict[str, tuple[list[str], list[str]]] = {
             "The mail key which was copied is still live.",
             "The old mail key is\nstill live.",
             "The key (the one from the old project) is still live.",
+            "The token for the server is still live.",
+            "The key from the old session is still live.",
+            "`MAIL_API_KEY` of the worker is still live.",
             "The PAT expires 2041-12-01 and has no owner.",
         ],
         [

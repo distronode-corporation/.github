@@ -640,6 +640,18 @@ _LIVENESS_SUBJECT = _c(
     r"\s++(?:(?:is|was|are|were|remains?|remained|stays?|stayed)\s++)?$",
     IC,
 )
+# A liveness noun after a credential and a preposition ("the token for the server is still
+# live") is only the credential's object: the credential is what is still live.
+_PREPOSITION = _c(r"\b(?:for|of|on|in|from|to|with|at|by|behind|under|via|through|over|inside|within)\b", IC)
+
+
+def _credential_owns(text: str, start: int, end: int) -> bool:
+    """A credential word or secret-like name in text[start:end] with a preposition after it."""
+    before = text[start:end]
+    ends = [m.end() for m in CREDENTIAL_WORD.finditer(before)] + [m.end() for m in _secret_names(before)]
+    return bool(ends) and _PREPOSITION.search(before, max(ends)) is not None
+
+
 CREDENTIAL_HEALTH_ALONE = _c(r"\b" + _NEG + r"\s++(?:yet\s++)?(?:been\s++)?(?:verified|tested)\s++in\s++prod(?:uction)?\b", IC)
 
 
@@ -652,7 +664,9 @@ def _find_credential_health(text: str) -> Iterator[tuple[int, int]]:
             if CREDENTIAL_WORD.search(window) or any(True for _ in _secret_names(window)):
                 yield m.start(), m.end()
     for m in STILL_LIVE.finditer(text):
-        if _LIVENESS_SUBJECT.search(text, max(0, m.start() - 40), m.start()):
+        lo = max(0, m.start() - 40)
+        subject = _LIVENESS_SUBJECT.search(text, lo, m.start())
+        if subject is not None and not _credential_owns(text, lo, subject.start()):
             continue
         window = _window(text, m, 40, 20)
         if CREDENTIAL_WORD.search(window) or any(True for _ in _secret_names(window)):
