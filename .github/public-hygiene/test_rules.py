@@ -163,6 +163,8 @@ CASES: dict[str, tuple[list[str], list[str]]] = {
             "We haven't rotated the token since the leak.",
             "Seller id `WIDGET_SELLER_ID` stored with `verified=false`.",
             "The old mail key is still live; rotation owed.",
+            "`MAIL_API_KEY` is still live.",
+            "The token from the old project is still live after the move.",
             "The PAT expires 2041-12-01 and has no owner.",
         ],
         [
@@ -173,6 +175,9 @@ CASES: dict[str, tuple[list[str], list[str]]] = {
             "Implements key rotation; rotation is due every 90 days for user API keys.",
             "Verified in production on 3.2.0.",
             "The session token expires after an hour.",
+            "If the replacement started with the same `WIM_SESSION_KEY` while the original was still live, that key now points at the replacement.",
+            "The session is still live, so its key is kept.",
+            "The token was sent while the connection was still live.",
             "Not tested on production hardware yet; CI only.",
             "Bug: the session cookie expiry is not checked before reuse.",
             "returns verified: false when the email is unconfirmed",
