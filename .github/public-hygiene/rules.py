@@ -640,14 +640,12 @@ _LIVENESS_SUBJECT = _c(
     r"\s++(?:(?:is|was|are|were|remains?|remained|stays?|stayed)\s++)?$",
     IC,
 )
-# A liveness noun that is the object of a preposition right after a credential ("the token
-# for the server is still live", "the token from the API key session") is only the
-# credential's object: the credential is what is still live. The preposition must follow the
-# credential directly and reach the noun within three words, with no clause break between.
-_OWNED_BY_CREDENTIAL = _c(
-    r"[`'\")\]]?\s++(?:for|of|on|in|from|to|with|without|at|by|near|behind|under|via|through|over|across|"
-    r"against|inside|within|into|onto|outside|beside|between|beyond|toward|towards|past|per|upon|around|about)"
-    r"\s++(?:[\w`'-]+\s++){0,3}$",
+# The clause that ends at a liveness noun: what follows the last sentence or clause break,
+# or the last subordinating word ("while the agent was still live"). A credential anywhere in
+# that clause before the noun ("the token for the server", "the token copied to the old
+# server") makes the credential what is still live.
+_CLAUSE_BREAK = _c(
+    r"[.;:!?\n]|\b(?:while|when|whenever|because|since|although|though|after|before|until|unless|if|but|so|whereas|once)\b",
     IC,
 )
 
@@ -675,11 +673,11 @@ class _CredentialSpans:
 
 
 def _credential_owns(text: str, spans: _CredentialSpans, lo: int, subject_start: int) -> bool:
-    """Some credential in text[lo:subject_start] has the liveness noun as its prepositional object."""
-    return any(
-        start >= lo and end <= subject_start and _OWNED_BY_CREDENTIAL.match(text, end, subject_start) is not None
-        for start, end in spans.overlapping(lo, subject_start)
-    )
+    """A credential in the same clause as the liveness noun, before it."""
+    start = lo
+    for m in _CLAUSE_BREAK.finditer(text, lo, subject_start):
+        start = m.end()
+    return any(a >= start and b <= subject_start for a, b in spans.overlapping(start, subject_start))
 
 
 CREDENTIAL_HEALTH_ALONE = _c(r"\b" + _NEG + r"\s++(?:yet\s++)?(?:been\s++)?(?:verified|tested)\s++in\s++prod(?:uction)?\b", IC)

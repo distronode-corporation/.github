@@ -177,6 +177,10 @@ CASES: dict[str, tuple[list[str], list[str]]] = {
             "The token for the password server is still live.",
             "The token without the worker is still live.",
             "The token near the worker is still live.",
+            "The key for the old mail relay server is still live.",
+            "The token used by the server is still live.",
+            "The token copied to the server is still live.",
+            "Token for the old US mail server is still live.",
             "The PAT expires 2041-12-01 and has no owner.",
         ],
         [
