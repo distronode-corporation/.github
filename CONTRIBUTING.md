@@ -20,11 +20,11 @@ How a change is reviewed and accepted, who holds which role and how a release is
 
 ## What to expect
 
-Unless a repository's own CONTRIBUTING.md says otherwise, a maintainer gives a first reply to a
-new issue or pull request within 5 calendar days, and reviews a pull request again within 5
-calendar days of each push that answers the review. Our target for both is 2 business days. If
-you have heard nothing after 5 days, a comment on the thread is welcome. Security reports
-follow the separate times in
+In a repository that uses this default guide, a maintainer gives a first reply to a new issue
+or pull request within 5 calendar days, and reviews a pull request again within 5 calendar days
+of each push that answers the review. Our target for both is 2 business days. If you have heard
+nothing after 5 days, a comment on the thread is welcome. Security reports follow the separate
+times in
 [SECURITY.md](https://github.com/distronode-corporation/.github/blob/main/SECURITY.md).
 
 ## Principles
