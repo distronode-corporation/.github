@@ -1,5 +1,16 @@
 name: Queue watcher
 
+# `live` or `dry run`: the list of runs shows nothing else about the mode, and the
+# self-check (selfcheck.py) counts only a run named live. So `live` is said only for a
+# schedule or a dispatch with `dry_run` off, and only while QUEUE_WATCHER_DRY_RUN has a
+# value that queue_watcher.py reads as no dry run. A test pins it.
+run-name: >-
+  Queue watcher:
+  ${{ (github.event_name == 'schedule' ||
+  (github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) == 'false')) &&
+  contains(fromJSON('["", "false", "0", "no", "none"]'), format('{0}', vars.QUEUE_WATCHER_DRY_RUN))
+  && 'live' || 'dry run' }}
+
 # Every 5 minutes: puts a pull request back in its repository's merge queue after a
 # removal that was not its own fault (a timeout, or a job GitHub cancelled before any
 # runner picked it up), once per head commit and only on an approval given after the last

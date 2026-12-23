@@ -131,19 +131,35 @@ Details, all in `requeue.py`:
 A module is a class with a `name` and a `run(api, repo, act, bot, out)` method, added to
 `_registry()` in `queue_watcher.py`. The runner reads each repository's open pull requests
 once and hands them to every enabled module, each with its own `Actions` object and its
-own dry-run switch. A module that needs a new kind of write adds it to `Actions` (so the
+own dry-run switch. The run name says `live` only when no module is in dry run. A module that needs a new kind of write adds it to `Actions` (so the
 dry-run log covers it) and lists the App permission it needs here.
 
 ## Is it still running?
 
 `.github/workflows/queue-watcher-selfcheck.yml` runs weekly. It opens an issue (or
 comments on the open one) and fails when the watcher workflow is not active, has no
-successful scheduled run in the last hour, or `repos.txt` has drifted from the
+successful live run in the last hour, or `repos.txt` has drifted from the
 organization's merge-queue repositories; it closes the issue when all is well again. It
 runs even while the watcher is switched off: before the watcher has ever run it passes
 quietly, and after that a missing `QUEUE_WATCHER_CLIENT_ID` is reported like any other
 stop. Only an open issue opened by `github-actions[bot]` (type Bot, the job's own token)
 with the self-check marker counts as its issue.
+
+A live run is one that acted on the queues, however it was started. GitHub starts the
+scheduled runs hours apart at times, so the check does not look for them alone. The
+workflow's `run-name` says the mode, since the list of runs shows it nowhere else:
+
+| Run name | When | Counts |
+| --- | --- | --- |
+| `Queue watcher: live` | A schedule, or a dispatch with `dry_run` off, while `QUEUE_WATCHER_DRY_RUN` names no module | Yes |
+| `Queue watcher: dry run` | Everything else | No |
+| Any other name | A run from before the run name existed, or one that cannot be read | No |
+
+The check reads back past runs that do not count, up to the 1,000 runs GitHub returns.
+Just after the run name is added, no run has it yet: until the first live run has finished
+(minutes, if runs are dispatched every 5 minutes), the check reports the watcher and says
+that the older runs do not state their mode. Start it by hand after that run; it then
+passes and closes its issue.
 
 A re-queue GitHub refuses fails its run on purpose. The retries for one pull request end
 after 30 minutes, inside the self-check's hour, and the run that stops them succeeds: so
@@ -152,11 +168,12 @@ one stuck pull request is reported on that pull request, not as a stopped watche
 Its blind spot: GitHub disables every schedule of a public repository after 60 days
 without activity, the self-check's own schedule included, and a disabled workflow cannot
 report itself. To cover that, a scheduled workflow in another, busier repository can run
-the same age check against this repository's watcher. This repository is public, so the
+the same age check against this repository's watcher (the newest 100 runs are enough for
+one hour). This repository is public, so the
 read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
 
 ```yaml
-      - name: The organization's queue watcher ran in the last hour
+      - name: The organization's queue watcher ran live in the last hour
         env:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
@@ -164,11 +181,13 @@ read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
           set -euo pipefail
           wf="repos/$OWNER/.github/actions/workflows/queue-watcher.yml"
           state=$(gh api "$wf" --jq .state)
-          last=$(gh api "$wf/runs?status=success&event=schedule&per_page=1" --jq '.workflow_runs[0].updated_at // ""')
+          # Only a run that says it was live: not a dry run, nor one that says neither.
+          last=$(gh api "$wf/runs?status=success&per_page=100" \
+            --jq '[.workflow_runs[] | select(.display_title == "Queue watcher: live")][0].updated_at // ""')
           age=$(( ($(date +%s) - $(date -d "${last:-1970-01-01T00:00:00Z}" +%s)) / 60 ))
-          echo "queue watcher: $state, last success $age minutes ago"
+          echo "queue watcher: $state, last live success $age minutes ago"
           if [ "$state" != active ] || [ "$age" -gt 60 ]; then
-            echo "::error::The queue watcher is $state; last successful run $age minutes ago."
+            echo "::error::The queue watcher is $state; last successful live run $age minutes ago."
             exit 1
           fi
 ```

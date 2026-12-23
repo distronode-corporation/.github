@@ -8,11 +8,13 @@ import copy
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from unittest import mock
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -837,12 +839,18 @@ class SelfCheck(unittest.TestCase):
     WF = "/repos/octo/.github/actions/workflows/queue-watcher.yml"
     BOT = {"login": "github-actions[bot]", "type": "Bot"}
 
+    def a_run(self, minutes_ago: int, title: Any = "Queue watcher: live", event: str = "workflow_dispatch") -> dict[str, Any]:
+        at = (self.NOW - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"display_title": title, "event": event, "updated_at": at, "created_at": at, "html_url": "https://x/1"}
+
     def fake(self, state: str = "active", finished: str | None = "2026-12-08T11:40:00Z",
              issues: list[dict[str, Any]] | None = None) -> Any:
         class F:
             def __init__(s) -> None:
                 s.posts: list[tuple[str, dict[str, Any]]] = []
                 s.patches: list[tuple[str, dict[str, Any]]] = []
+                s.gets: list[str] = []
+                s.runs = [dict(self.a_run(0), updated_at=finished, created_at=finished)] if finished else []
 
             def get(s, path: str) -> Any:
                 if path.startswith("/orgs/octo/repos"):
@@ -851,8 +859,11 @@ class SelfCheck(unittest.TestCase):
                 if "/rules/branches/" in path:
                     return [{"type": "merge_queue"}] if path.split("/")[3] in ("a", "b") else []
                 if path.startswith(self.WF + "/runs"):
-                    runs = [{"updated_at": finished, "created_at": finished, "html_url": "https://x/1"}] if finished else []
-                    return {"workflow_runs": runs}
+                    s.gets.append(path)
+                    q = {k: v[0] for k, v in urllib.parse.parse_qs(path.partition("?")[2]).items()}
+                    size, page = int(q["per_page"]), int(q.get("page", "1"))
+                    found = [r for r in s.runs if q.get("event") in (None, r["event"])]
+                    return {"workflow_runs": found[(page - 1) * size:page * size]}
                 if path == self.WF:
                     return {"state": state}
                 return issues or []
@@ -867,6 +878,67 @@ class SelfCheck(unittest.TestCase):
 
     def go(self, f: Any, listed: list[str] | None = None) -> int:
         return sc.run(f, "octo/.github", "queue-watcher.yml", 60, self.NOW, out=lambda _: None, listed=listed)
+
+    def seen(self, *runs: dict[str, Any]) -> tuple[int, str, Any]:
+        """(exit status, first text written, the API) for these runs, newest first."""
+        f = self.fake()
+        f.runs = list(runs)
+        status = self.go(f)
+        return status, f.posts[0][1]["body"] if f.posts else "", f
+
+    def test_a_dispatched_live_run_counts_however_old_the_scheduled_one_is(self) -> None:
+        for event in ("workflow_dispatch", "schedule"):
+            status, _, f = self.seen(self.a_run(5, event=event), self.a_run(500, event="schedule"))
+            self.assertEqual((status, f.posts), (0, []), event)
+
+    def test_a_dry_run_never_counts(self) -> None:
+        status, text, _ = self.seen(self.a_run(5, sc.DRY_TITLE), self.a_run(500, event="schedule"))
+        self.assertEqual(status, 1)
+        self.assertIn("500 minutes ago", text)
+        self.assertIn("Newer successful runs that do not count: 1 dry run, 0 that do not say", text)
+        self.assertEqual(self.seen(self.a_run(5, sc.DRY_TITLE))[0], 1)
+
+    def test_a_scheduled_dry_run_does_not_count_either(self) -> None:
+        self.assertEqual(self.seen(self.a_run(5, sc.DRY_TITLE, event="schedule"))[0], 1)
+
+    def test_a_run_whose_mode_cannot_be_read_does_not_count(self) -> None:
+        for title in ("Queue watcher", "", None, "queue watcher: live", "Queue watcher: live ", "Queue watcher: ", 7):
+            status, text, _ = self.seen(self.a_run(5, title))
+            self.assertEqual(status, 1, title)
+            self.assertIn("0 dry runs, 1 that does not say", text)
+        nameless = self.a_run(5)
+        del nameless["display_title"]
+        self.assertEqual(self.seen(nameless)[0], 1)
+
+    def test_just_after_the_run_name_is_added(self) -> None:
+        """Runs from before it have no mode: not healthy, and the text says what to do.
+        The first live run after it is enough."""
+        before = [self.a_run(m, "Queue watcher") for m in range(3, 60, 5)]
+        status, text, _ = self.seen(*before)
+        self.assertEqual(status, 1)
+        self.assertIn("has no successful live run", text)
+        self.assertIn("start this check again once a live run has finished", text)
+        self.assertEqual(self.seen(self.a_run(1), *before)[0], 0)
+
+    def test_many_dry_runs_first_are_read_past(self) -> None:
+        status, _, f = self.seen(*[self.a_run(1, sc.DRY_TITLE)] * 250, self.a_run(20))
+        self.assertEqual((status, len(f.gets)), (0, 3))
+
+    def test_the_search_is_bounded(self) -> None:
+        status, text, f = self.seen(*[self.a_run(1, sc.DRY_TITLE)] * 1200, self.a_run(20))
+        self.assertEqual((status, len(f.gets)), (1, sc.MAX_RUN_PAGES))
+        self.assertIn("1000 dry runs", text)
+
+    def test_an_unexpected_answer_is_no_verdict(self) -> None:
+        f = self.fake(issues=[{"number": 5, "body": sc.MARK, "user": self.BOT}])
+        get = f.get
+        f.get = lambda path: {"message": "?"} if "/runs?" in path else get(path)
+        self.assertEqual((self.go(f), f.posts, f.patches), (1, [], []))
+
+    def test_the_readme_example_looks_for_the_same_title(self) -> None:
+        text = (HERE / "README.md").read_text()
+        self.assertIn(f'select(.display_title == "{sc.LIVE_TITLE}")', text)
+        self.assertNotIn("event=schedule", text)
 
     def test_someone_elses_issue_with_the_marker_is_not_touched(self) -> None:
         f = self.fake(finished="2026-12-08T09:00:00Z", issues=[{"number": 4, "body": sc.MARK, "user": {"login": "mallory", "type": "User"}}])
@@ -956,6 +1028,23 @@ class Workflow(unittest.TestCase):
                 self.assertRegex(line, r"@[0-9a-f]{40} # v\d")
         self.assertNotIn("secrets: inherit", text)
         self.assertIn("cron: '*/5 * * * *'", text)
+
+    def test_the_run_name_says_the_mode(self) -> None:
+        """What the self-check reads. `live` is said only for a schedule, or a dispatch
+        with `dry_run` off, and only for a variable value that queue_watcher.py reads as
+        no dry run; everything else says `dry run`."""
+        text = WORKFLOW.read_text()
+        name = re.search(r"\nrun-name: >-\n((?:  .*\n)+)", text)
+        assert name
+        line = " ".join(name[1].split())
+        self.assertEqual(line, (
+            "Queue watcher: ${{ (github.event_name == 'schedule' || "
+            "(github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) == 'false')) && "
+            "contains(fromJSON('[\"\", \"false\", \"0\", \"no\", \"none\"]'), format('{0}', vars.QUEUE_WATCHER_DRY_RUN)) "
+            "&& 'live' || 'dry run' }}"))
+        self.assertEqual((sc.LIVE_TITLE, sc.DRY_TITLE), ("Queue watcher: live", "Queue watcher: dry run"))
+        for off in json.loads(re.search(r"fromJSON\('(.*?)'\)", line)[1]):  # type: ignore[index]
+            self.assertEqual(qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": off}).dry_run, set(), off)
 
     def test_one_run_at_a_time(self) -> None:
         """What keeps two runs from both posting a notice, or both planning a re-queue."""
