@@ -315,7 +315,8 @@ class RequeueCases(unittest.TestCase):
         self.assertEqual(f.labels(), ["queue-failed"])
         [body] = f.comments()
         self.assertTrue(body.startswith(rq.marker("failed", HEAD) + "\n"))
-        self.assertIn("did not go back in within 30 minutes", body)
+        self.assertIn("planned to put it back, but it was not back in the queue after 30 minutes", body)
+        self.assertNotIn("tried", body)
         self.assertIn("conflict", body)
 
     def test_the_stop_needs_no_approval_and_no_free_slot(self) -> None:
@@ -324,6 +325,31 @@ class RequeueCases(unittest.TestCase):
         with mock.patch.object(qw, "MAX_REQUEUES", 0):
             run(f, now="2026-12-08T16:20:00Z")
         self.assertEqual((f.mutations, f.labels(), len(f.comments())), ([], ["queue-failed"], 1))
+
+    def test_the_stop_takes_the_reapproval_label_away(self) -> None:
+        f = self.never_landed()
+        f.detail["reviews"]["nodes"] = []
+        f.my_comment(rq.marker("reapproval", HEAD), at="2026-12-08T15:50:00Z")
+        f.prs[0]["labels"] = {"nodes": [{"name": "needs-reapproval"}, {"name": "other"}]}
+        run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual(f.deletes, [f"/repos/{REPO}/issues/7/labels/needs-reapproval"])
+        [body] = f.comments()
+        self.assertIn("A new approval does not start the tries again", body)
+
+    def test_the_stop_removes_no_label_that_is_not_there(self) -> None:
+        f = self.never_landed()
+        run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual((f.labels(), f.deletes), (["queue-failed"], []))
+
+    def test_the_stop_is_finished_by_the_next_run_when_the_label_cannot_be_removed(self) -> None:
+        """The comment carries the marker that ends it, so it goes last."""
+        f = self.never_landed()
+        f.prs[0]["labels"] = {"nodes": [{"name": "needs-reapproval"}]}
+        with mock.patch.object(f, "delete", side_effect=qw.ApiError("DELETE: HTTP 502")):
+            status, _, _ = run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual((status, f.comments()), (1, []))
+        run(f, now="2026-12-08T16:25:00Z")
+        self.assertEqual((len(f.deletes), len(f.comments())), (1, 1))
 
     def test_a_marker_without_a_readable_time_stops(self) -> None:
         for at in ("", "yesterday", "2026-12-08T15:45:00"):
@@ -626,13 +652,25 @@ class RequeueCases(unittest.TestCase):
     def main_output(self, f: Fake, dry: str) -> tuple[int, str, str, str]:
         with tempfile.TemporaryDirectory() as d:
             out_file, summary_file = Path(d) / "output", Path(d) / "summary"
-            env = {"GH_TOKEN": "t", "GITHUB_OUTPUT": str(out_file), "GITHUB_STEP_SUMMARY": str(summary_file),
-                   "QUEUE_WATCHER_MODULES": "requeue", "QUEUE_WATCHER_DRY_RUN": dry}
+            env = {"GH_TOKEN": "t", "APP_SLUG": "queue-watcher", "GITHUB_OUTPUT": str(out_file),
+                   "GITHUB_STEP_SUMMARY": str(summary_file), "QUEUE_WATCHER_MODULES": "requeue",
+                   "QUEUE_WATCHER_DRY_RUN": dry}
             stdout = io.StringIO()
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
                     contextlib.redirect_stdout(stdout):
                 status = qw.main()
             return status, out_file.read_text(), summary_file.read_text(), stdout.getvalue()
+
+    def test_without_its_own_name_the_run_stops_before_it_reads_anything(self) -> None:
+        for env in ({"GH_TOKEN": "t"}, {"GH_TOKEN": "t", "APP_SLUG": ""}):
+            f = Fake()
+            f.set_reason("checks_timed_out")
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
+                    contextlib.redirect_stdout(stdout):
+                status = qw.main()
+            self.assertEqual((status, f.gets, f.posts), (1, [], []))
+            self.assertIn("::error::APP_SLUG is empty", stdout.getvalue())
 
     def test_dry_run_summary_lists_the_requeues_and_the_output_stays_empty(self) -> None:
         f = Fake()
@@ -661,7 +699,8 @@ class RequeueCases(unittest.TestCase):
         f.routes["/installation/repositories"]["repositories"].append({"full_name": "octo/gone", "default_branch": "main"})
         with tempfile.TemporaryDirectory() as d:
             out_file = Path(d) / "output"
-            env = {"GH_TOKEN": "t", "GITHUB_OUTPUT": str(out_file), "QUEUE_WATCHER_MODULES": "requeue"}
+            env = {"GH_TOKEN": "t", "APP_SLUG": "queue-watcher", "GITHUB_OUTPUT": str(out_file),
+                   "QUEUE_WATCHER_MODULES": "requeue"}
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = qw.main()

@@ -25,8 +25,9 @@ the `requeued` marker is written. A re-queue counts as done once the pull reques
 added to the queue after its marker; a marker with no add after it (the `requeue` job
 failed, or GitHub refused) is tried again at the next run, with the same checks and no
 new comment, until the marker is RETRY_MINUTES old. Then the pull request gets the label
-`queue-failed` and one comment saying so, and nothing more at that commit. The marker's
-own age is the limit, so no try has to be counted or written down.
+`queue-failed` and one comment saying so, loses `needs-reapproval` if it has it, and
+nothing more happens at that commit. The marker's own age is the limit, so no try has
+to be counted or written down.
 
 Two runs never overlap (the workflow's `concurrency` group), which is what keeps a
 comment from being posted twice: GitHub has no "comment once". Before the notice that
@@ -312,12 +313,13 @@ def failure_comment(sha: str, reason: str, verdict: Verdict, repeat: bool) -> st
 def refused_comment(sha: str, reason: str, verdict: Verdict) -> str:
     return "\n".join([
         marker("failed", sha),
-        f"The merge queue removed this pull request (`{reason}`, {verdict.kind}) at `{sha[:12]}`. The watcher tried "
-        f"to put it back, but it did not go back in within {RETRY_MINUTES} minutes, so the watcher has stopped "
-        "trying at this commit.",
+        f"The merge queue removed this pull request (`{reason}`, {verdict.kind}) at `{sha[:12]}`. The watcher "
+        f"planned to put it back, but it was not back in the queue after {RETRY_MINUTES} minutes, so the watcher "
+        "has stopped at this commit.",
         "",
         "GitHub refuses a pull request that has a conflict with its base branch or does not meet one of the "
-        "branch's rules. Check it for that, then push the fix, or add it to the queue yourself.",
+        "branch's rules. Check it for that, then push the fix, or add it to the queue by hand. "
+        "A new approval does not start the tries again.",
     ])
 
 
@@ -385,6 +387,10 @@ class Requeue:
                 out(f"{where}: another run has just said why the re-queue stopped")
                 return
             act.label(repo.name, pr.number, *LABEL_FAILED)
+            # An approval changes nothing now. Before the comment, whose marker is the
+            # last word at this commit: a write that fails here is repeated next run.
+            if LABEL_REAPPROVE[0] in pr.labels:
+                act.unlabel(repo.name, pr.number, LABEL_REAPPROVE[0])
             act.comment(repo.name, pr.number, refused_comment(sha, removed.reason, verdict))
             return
         ok, why = approved_after_push(api, repo.name, pr, detail)

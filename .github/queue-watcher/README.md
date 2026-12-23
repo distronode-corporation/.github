@@ -68,7 +68,7 @@ add:
 | `failed_checks`, and every check that had failed by the removal was a GitHub Actions job cancelled before any runner ran a step of it (capacity) | Same as a timeout |
 | `failed_checks`, anything else | Label `queue-failed`, and one comment listing the failed checks with links to their logs |
 | A second timeout or capacity removal at a commit it already re-queued | No re-queue; the same one-time notice as a real failure |
-| A re-queue that is still not in the queue 30 minutes after it was planned | No more tries at that commit; label `queue-failed` and one comment saying so |
+| A re-queue that is still not in the queue 30 minutes after it was planned | No more tries at that commit; label `queue-failed` and one comment saying so; the label `needs-reapproval` is removed |
 | Approval missing or older than the last push | Label `needs-reapproval` and one comment; the next run re-queues once a code owner approves |
 | `manual`, `merged`, a merge conflict, anything else | Nothing |
 | Already back in the queue, or a draft | Nothing |
@@ -101,8 +101,9 @@ Details, all in `requeue.py`:
   a marker with no add after it and plans the re-queue again (same checks, no new
   comment) until the marker is `RETRY_MINUTES` (30) old, about six tries. Then it posts
   the one-time notice, with or without an approval, and does nothing more at that commit:
-  a new push starts over, and anyone who may can still add it to the queue by hand. At
-  most `MAX_REQUEUES` (20) re-queues are planned per run, and each run starts
+  a new approval does not start the tries again, a new push starts over, and anyone who
+  may can still add it to the queue by hand. At most `MAX_REQUEUES` (20) re-queues are
+  planned per run, and each run starts
   its pass at a different repository (by run number), so one repository's retries cannot
   take every slot run after run. A dry run sends none to the `requeue` job, so it does
   not run and no write token is minted; the log and the step summary instead count and

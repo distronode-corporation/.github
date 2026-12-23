@@ -459,7 +459,10 @@ def main() -> int:
         print(f"::error::{e}")
         return 1
     slug = os.environ.get("APP_SLUG", "")
-    bot = f"{slug}[bot]" if slug else ""
+    if not slug:
+        print("::error::APP_SLUG is empty. The watcher needs its own name to find its comments.")
+        return 1
+    bot = f"{slug}[bot]"
     print(f"modules: {', '.join(config.modules)}; dry-run: {', '.join(sorted(config.dry_run)) or 'none'}")
     plan: list[dict[str, Any]] = []
     would: list[dict[str, Any]] = []
