@@ -333,7 +333,7 @@ class RequeueCases(unittest.TestCase):
     def test_more_than_100_reviews_are_all_read(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
-        bot_reviews = [{"state": "COMMENTED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "coderabbitai[bot]"}}] * 100
+        bot_reviews = [{"state": "COMMENTED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "coderabbitai", "__typename": "Bot"}}] * 100
         f.detail["reviews"] = {"pageInfo": {"hasPreviousPage": True, "startCursor": "c1"}, "nodes": bot_reviews}
         older = fixture("detail_node")["reviews"]["nodes"]
         gql = f.graphql
@@ -361,18 +361,49 @@ class RequeueCases(unittest.TestCase):
         f = Fake()
         f.set_reason("checks_timed_out")
         f.detail["reviews"]["nodes"] = [
-            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "someone"}},
-            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "contributor"}},
-            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "helper[bot]"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "someone", "__typename": "User"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "contributor", "__typename": "User"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "helper", "__typename": "Bot"}},
         ]
         run(f)
         self.assertEqual(f.mutations, [])
+
+    def test_only_an_approval_by_a_user_counts(self) -> None:
+        """GraphQL names an app bot by its bare slug, so only the type tells it from a
+        person. Each of these has a code owner's login and write access."""
+        owner = {"login": "owner"}
+        for author in ({**owner, "__typename": "Bot"}, {**owner, "__typename": "Mannequin"},
+                       {**owner, "__typename": "Organization"}, {**owner, "__typename": "EnterpriseUserAccount"},
+                       {**owner, "__typename": "SomethingNew"}, {**owner, "__typename": None}, owner,
+                       {"__typename": "User"}, None):
+            for codeowners in (True, False):
+                f = Fake()
+                f.set_reason("checks_timed_out")
+                if not codeowners:
+                    del f.routes[f"/repos/{REPO}/contents/.github/CODEOWNERS"]
+                    f.routes[f"/repos/{REPO}/collaborators/owner/permission"] = {"permission": "admin"}
+                f.detail["reviews"]["nodes"] = [
+                    {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": author}]
+                run(f)
+                self.assertEqual((f.mutations, f.labels()), ([], ["needs-reapproval"]), (author, codeowners))
+
+    def test_a_bots_review_leaves_a_users_approval_standing(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["reviews"]["nodes"].append({"state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T15:30:00Z",
+                                             "author": {"login": "owner", "__typename": "Bot"}})
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+
+    def test_every_review_query_asks_for_the_authors_type(self) -> None:
+        for query in (rq.REVIEWS_QUERY, rq.DETAIL_QUERY):
+            self.assertIn("nodes { state submittedAt author { login __typename } }", query)
 
     def test_owner_approval_later_dismissed_does_not_count(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
         f.detail["reviews"]["nodes"].append(
-            {"state": "DISMISSED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner"}})
+            {"state": "DISMISSED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner", "__typename": "User"}})
         run(f)
         self.assertEqual(f.mutations, [])
 
@@ -380,7 +411,7 @@ class RequeueCases(unittest.TestCase):
         f = Fake()
         f.set_reason("checks_timed_out")
         f.detail["reviews"]["nodes"].append(
-            {"state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner"}})
+            {"state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner", "__typename": "User"}})
         run(f)
         self.assertEqual(f.mutations, [])
 

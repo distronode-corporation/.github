@@ -6,14 +6,16 @@
         "state": "COMMENTED",
         "submittedAt": "2026-12-08T13:00:00Z",
         "author": {
-          "login": "coderabbitai[bot]"
+          "login": "coderabbitai",
+          "__typename": "Bot"
         }
       },
       {
         "state": "APPROVED",
         "submittedAt": "2026-12-08T15:20:00Z",
         "author": {
-          "login": "owner"
+          "login": "owner",
+          "__typename": "User"
         }
       }
     ]

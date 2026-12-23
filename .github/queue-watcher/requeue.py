@@ -37,7 +37,8 @@ Who counts as a code owner: every user named in the base branch's CODEOWNERS (th
 `.github/`, root and `docs/` locations, in GitHub's order). A team entry cannot be
 expanded with this App's permissions, so a team member's approval does not count; and a
 repository with no CODEOWNERS user entry counts anyone with write access. The author's
-own review and a bot's never count.
+own review never counts, and only a review whose author GitHub calls a `User` does: not
+a bot's, a deleted account's or any other type's.
 """
 
 from __future__ import annotations
@@ -66,7 +67,7 @@ query($id: ID!, $before: String) {
     ... on PullRequest {
       reviews(last: 100, before: $before) {
         pageInfo { hasPreviousPage startCursor }
-        nodes { state submittedAt author { login } }
+        nodes { state submittedAt author { login __typename } }
       }
     }
   }
@@ -80,7 +81,7 @@ query($id: ID!) {
       headRefOid
       reviews(last: 100) {
         pageInfo { hasPreviousPage startCursor }
-        nodes { state submittedAt author { login } }
+        nodes { state submittedAt author { login __typename } }
       }
       timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
         nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } }
@@ -189,10 +190,13 @@ def approved_after_push(api: Api, repo: str, pr: PullRequest, detail: Detail) ->
         return False, "the time of the last push could not be established"
     latest: dict[str, dict[str, Any]] = {}
     for r in detail.reviews:
-        login = ((r.get("author") or {}).get("login") or "")
+        author = r.get("author") or {}
+        login = author.get("login") or ""
         if r.get("state") not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") or not r.get("submittedAt"):
             continue
-        if not login or login == pr.author or login.endswith("[bot]"):
+        # By type, never by name: GraphQL gives an app bot's bare slug, without the
+        # `[bot]` REST adds. A deleted account, or a type this does not know, is no User.
+        if author.get("__typename") != "User" or not login or login == pr.author:
             continue
         if login not in latest or r["submittedAt"] > latest[login]["submittedAt"]:
             latest[login] = r

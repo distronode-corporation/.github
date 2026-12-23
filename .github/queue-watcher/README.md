@@ -84,7 +84,9 @@ Details, all in `requeue.py`:
   unknown and no approval counts.
 - **Who can approve.** Users named in the base branch's CODEOWNERS. A team entry cannot be
   expanded with the App's permissions, so a team member's approval does not count. With
-  no CODEOWNERS user entry, anyone with write access counts. Never the author, never a bot.
+  no CODEOWNERS user entry, anyone with write access counts. Never the author, and
+  only an account GitHub gives the type `User`: never a bot, a deleted account or any
+  other type.
 - **What failed.** The entry's last merge group: its GitHub Actions jobs (with their
   steps) and any other app's check runs, counting only what completed by the time of the
   removal. Jobs still running then were cancelled by the removal and do not count. A
