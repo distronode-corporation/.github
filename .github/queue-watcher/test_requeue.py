@@ -674,6 +674,16 @@ class RequeueCases(unittest.TestCase):
             self.assertEqual((status, f.gets, f.posts), (1, [], []))
             self.assertIn("::error::APP_SLUG is empty", stdout.getvalue())
 
+    def test_a_module_list_that_names_none_stops_the_run(self) -> None:
+        for modules in (",", " ", " , ,"):
+            f, stdout = Fake(), io.StringIO()
+            env = {"GH_TOKEN": "t", "APP_SLUG": "queue-watcher", "QUEUE_WATCHER_MODULES": modules}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
+                    contextlib.redirect_stdout(stdout):
+                status = qw.main()
+            self.assertEqual((status, f.gets), (1, []), modules)
+            self.assertIn("::error::QUEUE_WATCHER_MODULES names no module", stdout.getvalue())
+
     def test_dry_run_summary_lists_the_requeues_and_the_output_stays_empty(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
@@ -841,7 +851,7 @@ class SelfCheck(unittest.TestCase):
 
     def a_run(self, minutes_ago: int, title: Any = "Queue watcher: live", event: str = "workflow_dispatch") -> dict[str, Any]:
         at = (self.NOW - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return {"display_title": title, "event": event, "updated_at": at, "created_at": at, "html_url": "https://x/1"}
+        return {"display_title": title, "event": event, "head_branch": "main", "updated_at": at, "created_at": at, "html_url": "https://x/1"}
 
     def fake(self, state: str = "active", finished: str | None = "2026-12-08T11:40:00Z",
              issues: list[dict[str, Any]] | None = None) -> Any:
@@ -862,7 +872,8 @@ class SelfCheck(unittest.TestCase):
                     s.gets.append(path)
                     q = {k: v[0] for k, v in urllib.parse.parse_qs(path.partition("?")[2]).items()}
                     size, page = int(q["per_page"]), int(q.get("page", "1"))
-                    found = [r for r in s.runs if q.get("event") in (None, r["event"])]
+                    found = [r for r in s.runs if q.get("event") in (None, r["event"])
+                             and q.get("branch") in (None, r["head_branch"])]
                     return {"workflow_runs": found[(page - 1) * size:page * size]}
                 if path == self.WF:
                     return {"state": state}
@@ -897,6 +908,18 @@ class SelfCheck(unittest.TestCase):
         self.assertIn("500 minutes ago", text)
         self.assertIn("Newer successful runs that do not count: 1 dry run, 0 that do not say", text)
         self.assertEqual(self.seen(self.a_run(5, sc.DRY_TITLE))[0], 1)
+
+    def test_a_rerun_does_not_make_an_old_run_new(self) -> None:
+        """A re-run renews `updated_at`; the watcher has not run since `created_at`."""
+        rerun = dict(self.a_run(180), updated_at=self.a_run(5)["updated_at"])
+        status, text, _ = self.seen(rerun)
+        self.assertEqual(status, 1)
+        self.assertIn("started 180 minutes ago", text)
+
+    def test_a_run_of_another_branch_does_not_count(self) -> None:
+        status, text, _ = self.seen(dict(self.a_run(5), head_branch="try-it"), self.a_run(180))
+        self.assertEqual(status, 1)
+        self.assertIn("180 minutes ago", text)
 
     def test_a_scheduled_dry_run_does_not_count_either(self) -> None:
         self.assertEqual(self.seen(self.a_run(5, sc.DRY_TITLE, event="schedule"))[0], 1)
@@ -938,6 +961,9 @@ class SelfCheck(unittest.TestCase):
     def test_the_readme_example_looks_for_the_same_title(self) -> None:
         text = (HERE / "README.md").read_text()
         self.assertIn(f'select(.display_title == "{sc.LIVE_TITLE}")', text)
+        self.assertIn("/runs?branch=main&status=success&per_page=100", text)
+        self.assertIn("[0].created_at", text)
+        self.assertNotIn("updated_at", text)
         self.assertNotIn("event=schedule", text)
 
     def test_someone_elses_issue_with_the_marker_is_not_touched(self) -> None:

@@ -380,6 +380,8 @@ class Config:
     def from_env(cls, env: dict[str, str]) -> "Config":
         known = MODULES()
         mods = list(dict.fromkeys(m.strip() for m in (env.get("QUEUE_WATCHER_MODULES") or "requeue").split(",") if m.strip()))
+        if not mods:
+            raise ValueError(f"QUEUE_WATCHER_MODULES names no module; known: {', '.join(sorted(known))}")
         unknown = [m for m in mods if m not in known]
         if unknown:
             raise ValueError(f"unknown module(s): {', '.join(unknown)}; known: {', '.join(sorted(known))}")

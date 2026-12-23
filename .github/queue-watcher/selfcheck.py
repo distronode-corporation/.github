@@ -9,11 +9,12 @@ the workflow is not `active`, that run is older than MAX_AGE_MINUTES (default 60
 list has drifted, it opens an issue in this repository (or comments on the open one) and
 exits 1, so the run is red too. When the watcher is healthy again it closes that issue.
 
-A live run is one that acted on the queues, however it was started: GitHub starts the
-scheduled runs hours apart, so most runs may be dispatched. The run's name says it
-(LIVE_TITLE, exactly). A dry run does not count, nor does a run whose name says neither,
+A live run is one of `main` that acted on the queues, scheduled or dispatched: GitHub
+starts the scheduled runs hours apart, so most runs may be dispatched. The run's name says
+it (LIVE_TITLE, exactly). A dry run does not count, nor does a run whose name says neither,
 such as one from before the workflow had a `run-name`: with only those in the last hour
-the watcher is reported, never called healthy.
+the watcher is reported, never called healthy. The name is made before the run reads its
+mode, so a run can be a dry run under the name live if the variable changed in between.
 
 What it cannot see: GitHub disables every schedule of a public repository after 60 days
 without activity in it, this one included, and a disabled workflow never runs to report
@@ -52,11 +53,11 @@ def parse_time(text: str) -> datetime:
 
 
 def newest_live_run(api: Any, repo: str, workflow: str) -> tuple[dict[str, Any] | None, str]:
-    """The newest successful live run, or None, and what was passed over before it."""
+    """The newest successful live run of `main`, or None, and what was passed over before it."""
     dry = unknown = 0
     live = None
     for page in range(1, MAX_RUN_PAGES + 1):
-        data = api.get(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=success&per_page=100&page={page}")
+        data = api.get(f"/repos/{repo}/actions/workflows/{workflow}/runs?branch=main&status=success&per_page=100&page={page}")
         batch = (data or {}).get("workflow_runs")
         if not isinstance(batch, list):
             raise ApiError(f"GET the runs of {workflow}: unexpected response")
@@ -96,12 +97,13 @@ def health(api: Any, repo: str, workflow: str, max_age: int, now: datetime,
     latest, note = newest_live_run(api, repo, workflow)
     if not latest:
         return False, f"`{workflow}` has no successful live run.{note}"
-    when = parse_time(latest.get("updated_at") or latest["created_at"])
+    # Not `updated_at`: a re-run of one of its jobs renews that, and watches nothing.
+    when = parse_time(latest["created_at"])
     age = int((now - when).total_seconds() // 60)
     if age > max_age:
-        return False, (f"The newest successful live run of `{workflow}` finished {age} minutes ago "
+        return False, (f"The newest successful live run of `{workflow}` started {age} minutes ago "
                        f"(limit {max_age}): {latest.get('html_url', '')}{note}")
-    return True, f"`{workflow}` is active; its newest successful live run finished {age} minutes ago."
+    return True, f"`{workflow}` is active; its newest successful live run started {age} minutes ago."
 
 
 def drift(api: Any, org: str, listed: list[str]) -> str:

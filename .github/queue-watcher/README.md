@@ -124,7 +124,7 @@ Details, all in `requeue.py`:
 | `QUEUE_WATCHER_PRIVATE_KEY` (Actions secret) | The App's private key. |
 | `QUEUE_WATCHER_DRY_RUN` (variable) | `all`, or comma-separated modules, that only log what they would do |
 | `dry_run` (workflow_dispatch input, on by default) | The whole run only logs |
-| `QUEUE_WATCHER_MODULES` (variable) | Comma-separated modules to run; default `requeue` |
+| `QUEUE_WATCHER_MODULES` (variable) | Comma-separated modules to run; default `requeue`. A list that names none fails the run |
 
 ## Adding a module
 
@@ -138,22 +138,27 @@ dry-run log covers it) and lists the App permission it needs here.
 
 `.github/workflows/queue-watcher-selfcheck.yml` runs weekly. It opens an issue (or
 comments on the open one) and fails when the watcher workflow is not active, has no
-successful live run in the last hour, or `repos.txt` has drifted from the
+successful live run started in the last hour, or `repos.txt` has drifted from the
 organization's merge-queue repositories; it closes the issue when all is well again. It
 runs even while the watcher is switched off: before the watcher has ever run it passes
 quietly, and after that a missing `QUEUE_WATCHER_CLIENT_ID` is reported like any other
 stop. Only an open issue opened by `github-actions[bot]` (type Bot, the job's own token)
 with the self-check marker counts as its issue.
 
-A live run is one that acted on the queues, however it was started. GitHub starts the
-scheduled runs hours apart at times, so the check does not look for them alone. The
-workflow's `run-name` says the mode, since the list of runs shows it nowhere else:
+A live run is one of `main` that acted on the queues, scheduled or dispatched. GitHub
+starts the scheduled runs hours apart at times, so the check does not look for them
+alone. The workflow's `run-name` says the mode, since the list of runs shows it nowhere else:
 
 | Run name | When | Counts |
 | --- | --- | --- |
 | `Queue watcher: live` | A schedule, or a dispatch with `dry_run` off, while `QUEUE_WATCHER_DRY_RUN` names no module | Yes |
 | `Queue watcher: dry run` | Everything else | No |
 | Any other name | A run from before the run name existed, or one that cannot be read | No |
+
+GitHub makes the name before the run reads its mode. So a run named live can still be a dry
+run if `QUEUE_WATCHER_DRY_RUN` was set while it waited, or, since GitHub does not say
+whether a re-run gets a new name, if it was re-run after that. The age is counted from
+when the run was created, which a re-run does not change.
 
 The check reads back past runs that do not count, up to the 1,000 runs GitHub returns.
 Just after the run name is added, no run has it yet: until the first live run has finished
@@ -182,12 +187,12 @@ read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
           wf="repos/$OWNER/.github/actions/workflows/queue-watcher.yml"
           state=$(gh api "$wf" --jq .state)
           # Only a run that says it was live: not a dry run, nor one that says neither.
-          last=$(gh api "$wf/runs?status=success&per_page=100" \
-            --jq '[.workflow_runs[] | select(.display_title == "Queue watcher: live")][0].updated_at // ""')
+          last=$(gh api "$wf/runs?branch=main&status=success&per_page=100" \
+            --jq '[.workflow_runs[] | select(.display_title == "Queue watcher: live")][0].created_at // ""')
           age=$(( ($(date +%s) - $(date -d "${last:-1970-01-01T00:00:00Z}" +%s)) / 60 ))
-          echo "queue watcher: $state, last live success $age minutes ago"
+          echo "queue watcher: $state, last successful live run started $age minutes ago"
           if [ "$state" != active ] || [ "$age" -gt 60 ]; then
-            echo "::error::The queue watcher is $state; last successful live run $age minutes ago."
+            echo "::error::The queue watcher is $state; last successful live run started $age minutes ago."
             exit 1
           fi
 ```
