@@ -109,7 +109,7 @@ jobs:
 
   # One leg per re-queue the `watch` job planned (none in a dry run). Runs even when the
   # watch job failed for another repository, since a planned re-queue's marker is
-  # already written; a leg that fails is planned again by the next run.
+  # already written; a leg that fails is planned again by the next run, for 30 minutes.
   requeue:
     name: requeue ${{ matrix.repo }}#${{ matrix.number }}
     needs: watch

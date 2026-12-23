@@ -28,6 +28,7 @@ REPO = "octo/app"
 BOT = "queue-watcher[bot]"
 HEAD = "1" * 40
 GROUP = "2" * 40
+NOW = "2026-12-08T15:50:00Z"  # a run's time: minutes after the fixture's removal
 
 
 def fixture(name: str) -> Any:
@@ -110,10 +111,11 @@ class Fake:
         self.routes[f"/repos/{REPO}/issues/7/comments"].append({"user": {"login": login}, "body": body, "created_at": at})
 
 
-def run(fake: Fake, dry: bool = False) -> tuple[int, list[str], list[str]]:
+def run(fake: Fake, dry: bool = False, now: str = NOW) -> tuple[int, list[str], list[str]]:
     out: list[str] = []
     cfg = qw.Config(modules=["requeue"], dry_run={"requeue"} if dry else set())
-    status, log = qw.run(fake, cfg, BOT, out=out.append, plan=fake.plan)
+    with mock.patch.object(rq, "utc_now", lambda: sc.parse_time(now)):
+        status, log = qw.run(fake, cfg, BOT, out=out.append, plan=fake.plan)
     fake.mutations = [{"id": e["id"], "head": e["head"]} for e in fake.plan]
     return status, log, out
 
@@ -289,6 +291,90 @@ class RequeueCases(unittest.TestCase):
         run(f)
         self.assertEqual(f.mutations, [])
         self.assertEqual(f.labels(), ["needs-reapproval"])
+
+    def never_landed(self) -> Fake:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", HEAD), at="2026-12-08T15:45:00Z")
+        return f
+
+    def test_a_requeue_github_keeps_refusing_stops_with_one_notice(self) -> None:
+        """A run every 5 minutes for two hours, each one refused."""
+        f = self.never_landed()
+        plans = []
+        for minute in range(50, 170, 5):
+            now = f"2026-12-08T{15 + minute // 60}:{minute % 60:02}:00Z"
+            before = len(f.comments())
+            f.plan.clear()
+            status, _, _ = run(f, now=now)
+            self.assertEqual(status, 0)
+            plans.append(len(f.mutations))
+            for body in f.comments()[before:]:
+                f.my_comment(body, at=now)
+        self.assertEqual(plans, [1] * 5 + [0] * 19)  # 15:50 to 16:10, after the first at 15:45
+        self.assertEqual(f.labels(), ["queue-failed"])
+        [body] = f.comments()
+        self.assertTrue(body.startswith(rq.marker("failed", HEAD) + "\n"))
+        self.assertIn("did not go back in within 30 minutes", body)
+        self.assertIn("conflict", body)
+
+    def test_the_stop_needs_no_approval_and_no_free_slot(self) -> None:
+        f = self.never_landed()
+        f.detail["reviews"]["nodes"] = []
+        with mock.patch.object(qw, "MAX_REQUEUES", 0):
+            run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual((f.mutations, f.labels(), len(f.comments())), ([], ["queue-failed"], 1))
+
+    def test_a_marker_without_a_readable_time_stops(self) -> None:
+        for at in ("", "yesterday", "2026-12-08T15:45:00"):
+            f = self.never_landed()
+            f.routes[f"/repos/{REPO}/issues/7/comments"][0]["created_at"] = at
+            f.prs[0]["timelineItems"]["nodes"] = f.prs[0]["timelineItems"]["nodes"][-1:]
+            run(f)
+            self.assertEqual((f.mutations, f.labels()), ([], ["queue-failed"]), at)
+
+    def test_a_new_push_starts_over_after_the_stop(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", "9" * 40), at="2026-12-08T10:00:00Z")
+        f.my_comment(rq.marker("failed", "9" * 40), at="2026-12-08T10:30:00Z")
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+        self.assertIn(rq.marker("requeued", HEAD), f.comments()[0])
+
+    def test_added_by_hand_after_the_stop_is_left_alone(self) -> None:
+        f = self.never_landed()
+        f.prs[0]["timelineItems"]["nodes"].append(
+            {"__typename": "AddedToMergeQueueEvent", "createdAt": "2026-12-08T16:30:00Z"})
+        run(f, now="2026-12-08T16:40:00Z")
+        self.assertEqual((f.mutations, f.posts), ([], []))
+
+    def test_an_overlapping_runs_stop_notice_is_not_repeated(self) -> None:
+        """Another run posts the notice after this one read the comments."""
+        f = self.never_landed()
+        get, reads = f.get, []
+
+        def racing(path: str) -> Any:
+            answer = get(path)
+            if "/issues/7/comments" in path:
+                reads.append(path)
+                if len(reads) == 1:
+                    f.my_comment(rq.marker("failed", HEAD), at="2026-12-08T16:19:59Z")
+            return answer
+
+        f.get = racing  # type: ignore[method-assign]
+        run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual(len(reads), 2)
+        self.assertEqual((f.mutations, f.posts), ([], []))
+
+    def test_a_dry_run_only_logs_the_stop(self) -> None:
+        f = self.never_landed()
+        _, log, _ = run(f, dry=True, now="2026-12-08T16:20:00Z")
+        self.assertEqual((f.mutations, f.posts), ([], []))
+        self.assertEqual(len([x for x in log if "[dry-run] would comment" in x]), 1)
+
+    def test_the_retries_end_well_before_the_self_check_calls_the_watcher_stale(self) -> None:
+        self.assertLessEqual(rq.RETRY_MINUTES, 30)
 
     def test_a_marker_in_the_same_second_as_the_add_counts_as_landed(self) -> None:
         f = Fake()
@@ -831,6 +917,10 @@ class Workflow(unittest.TestCase):
                 self.assertRegex(line, r"@[0-9a-f]{40} # v\d")
         self.assertNotIn("secrets: inherit", text)
         self.assertIn("cron: '*/5 * * * *'", text)
+
+    def test_one_run_at_a_time(self) -> None:
+        """What keeps two runs from both posting a notice, or both planning a re-queue."""
+        self.assertIn("\nconcurrency:\n  group: queue-watcher\n  cancel-in-progress: false\n", WORKFLOW.read_text())
 
     @staticmethod
     def mints(text: str) -> list[tuple[str, str, list[str]]]:

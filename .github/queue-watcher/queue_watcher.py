@@ -22,8 +22,8 @@ Modules (MODULES below). Each one has its own enable and dry-run switch:
 
 - `requeue`: a pull request the queue removed for a timeout, or for a check that GitHub
   cancelled before any runner picked it up (capacity), is put back once per head commit,
-  if a code owner approved it after its last push. Anything else that failed gets one
-  notice. See requeue.py.
+  if a code owner approved it after its last push. Anything else that failed, and a
+  re-queue GitHub keeps refusing, gets one notice. See requeue.py.
 
 Hard limits, for every module and every version: the watcher never approves, merges,
 pushes, creates a ref, tag or release, edits code or files, or touches a secret. The App's permissions are the second
