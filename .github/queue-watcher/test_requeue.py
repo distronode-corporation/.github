@@ -9,8 +9,11 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 import urllib.parse
 from unittest import mock
@@ -961,10 +964,46 @@ class SelfCheck(unittest.TestCase):
     def test_the_readme_example_looks_for_the_same_title(self) -> None:
         text = (HERE / "README.md").read_text()
         self.assertIn(f'select(.display_title == "{sc.LIVE_TITLE}")', text)
-        self.assertIn("/runs?branch=main&status=success&per_page=100", text)
+        self.assertIn("/runs?branch=main&status=success&per_page=100&page=$page", text)
         self.assertIn("[0].created_at", text)
         self.assertNotIn("updated_at", text)
         self.assertNotIn("event=schedule", text)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+    def test_the_readme_example_answers_like_the_self_check(self) -> None:
+        """Runs the example with a `gh` that serves the pages from files."""
+        block = re.search(r"```yaml\n(.*?)```", (HERE / "README.md").read_text(), re.S)
+        assert block
+        script = textwrap.dedent(block[1].split("run: |\n", 1)[1])
+        now = datetime.now(timezone.utc)
+
+        def a_run(minutes_ago: int, title: str) -> dict[str, str]:
+            return {"display_title": title, "created_at": (now - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+        dry, live = a_run(1, sc.DRY_TITLE), a_run(20, sc.LIVE_TITLE)
+        for name, state, runs, status, said, pages in (
+            ("live first", "active", [live], 0, "started 20 minutes ago", 1),
+            ("behind 250 dry runs", "active", [dry] * 250 + [live], 0, "started 20 minutes ago", 3),
+            ("too old", "active", [a_run(180, sc.LIVE_TITLE)], 1, "::error::", 1),
+            ("no run", "active", [], 1, "has no successful live run", 1),
+            ("only dry runs", "active", [dry] * 100, 1, "has no successful live run", 2),
+            ("past the limit", "active", [dry] * 1100 + [live], 1, "has no successful live run", sc.MAX_RUN_PAGES),
+            ("disabled", "disabled_manually", [live], 1, "is disabled_manually", 0),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                for page in range(1, 13):
+                    (Path(d) / f"{page}.json").write_text(json.dumps({"workflow_runs": runs[(page - 1) * 100:page * 100]}))
+                gh = Path(d) / "gh"
+                gh.write_text(f'#!/bin/bash\ncase "$2" in\n  *page=*) echo x >> "{d}/calls"; cat "{d}/${{2##*page=}}.json" ;;\n'
+                              f"  *) echo {state} ;;\nesac\n")
+                gh.chmod(0o755)
+                r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                                   env={"PATH": f"{d}:{os.environ['PATH']}", "OWNER": "octo"})
+                calls = Path(d) / "calls"
+                self.assertEqual((r.returncode, r.stderr), (status, ""), r.stdout)
+                self.assertIn(said, r.stdout)
+                self.assertNotRegex(r.stdout, r"\d{7} minutes")  # never an age since 1970
+                self.assertEqual(len(calls.read_text().split()) if calls.exists() else 0, pages)
 
     def test_someone_elses_issue_with_the_marker_is_not_touched(self) -> None:
         f = self.fake(finished="2026-12-08T09:00:00Z", issues=[{"number": 4, "body": sc.MARK, "user": {"login": "mallory", "type": "User"}}])

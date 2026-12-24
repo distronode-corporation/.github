@@ -173,8 +173,7 @@ one stuck pull request is reported on that pull request, not as a stopped watche
 Its blind spot: GitHub disables every schedule of a public repository after 60 days
 without activity, the self-check's own schedule included, and a disabled workflow cannot
 report itself. To cover that, a scheduled workflow in another, busier repository can run
-the same age check against this repository's watcher (the newest 100 runs are enough for
-one hour). This repository is public, so the
+the same age check against this repository's watcher. This repository is public, so the
 read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
 
 ```yaml
@@ -186,13 +185,27 @@ read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
           set -euo pipefail
           wf="repos/$OWNER/.github/actions/workflows/queue-watcher.yml"
           state=$(gh api "$wf" --jq .state)
+          if [ "$state" != active ]; then
+            echo "::error::The queue watcher's workflow is $state, not active."
+            exit 1
+          fi
           # Only a run that says it was live: not a dry run, nor one that says neither.
-          last=$(gh api "$wf/runs?branch=main&status=success&per_page=100" \
-            --jq '[.workflow_runs[] | select(.display_title == "Queue watcher: live")][0].created_at // ""')
-          age=$(( ($(date +%s) - $(date -d "${last:-1970-01-01T00:00:00Z}" +%s)) / 60 ))
-          echo "queue watcher: $state, last successful live run started $age minutes ago"
-          if [ "$state" != active ] || [ "$age" -gt 60 ]; then
-            echo "::error::The queue watcher is $state; last successful live run started $age minutes ago."
+          # GitHub returns at most 1,000 runs for this search: 10 pages of 100.
+          last=""
+          for page in {1..10}; do
+            runs=$(gh api "$wf/runs?branch=main&status=success&per_page=100&page=$page")
+            last=$(jq -r '[.workflow_runs[] | select(.display_title == "Queue watcher: live")][0].created_at // ""' <<< "$runs")
+            count=$(jq '.workflow_runs | length' <<< "$runs")
+            if [ -n "$last" ] || [ "$count" -lt 100 ]; then break; fi
+          done
+          if [ -z "$last" ]; then
+            echo "::error::The queue watcher has no successful live run among its newest successful runs (up to 1,000)."
+            exit 1
+          fi
+          age=$(( ($(date +%s) - $(date -d "$last" +%s)) / 60 ))
+          echo "The queue watcher's last successful live run started $age minutes ago."
+          if [ "$age" -gt 60 ]; then
+            echo "::error::The queue watcher's last successful live run started $age minutes ago (limit 60)."
             exit 1
           fi
 ```
