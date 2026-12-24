@@ -310,15 +310,15 @@ def failure_comment(sha: str, reason: str, verdict: Verdict, repeat: bool) -> st
     return "\n".join(lines)
 
 
-def refused_comment(sha: str, reason: str, verdict: Verdict) -> str:
+def not_back_comment(sha: str, reason: str, verdict: Verdict) -> str:
     return "\n".join([
         marker("failed", sha),
         f"The merge queue removed this pull request (`{reason}`, {verdict.kind}) at `{sha[:12]}`. The watcher "
-        f"planned to put it back, but it was not back in the queue after {RETRY_MINUTES} minutes, so the watcher "
-        "has stopped at this commit.",
+        f"planned to put it back, but it was not back in the queue after {RETRY_MINUTES} minutes: GitHub did not "
+        "accept or confirm the add in that time. The watcher has stopped at this commit.",
         "",
-        "GitHub refuses a pull request that has a conflict with its base branch or does not meet one of the "
-        "branch's rules. Check it for that, then push the fix, or add it to the queue by hand. "
+        "The watcher does not know why. Possible reasons: a conflict with the base branch, a branch rule the pull "
+        "request does not meet, or a temporary failure. Push a fix if it needs one, or add it to the queue by hand. "
         "A new approval does not start the tries again.",
     ])
 
@@ -391,7 +391,7 @@ class Requeue:
             # last word at this commit: a write that fails here is repeated next run.
             if LABEL_REAPPROVE[0] in pr.labels:
                 act.unlabel(repo.name, pr.number, LABEL_REAPPROVE[0])
-            act.comment(repo.name, pr.number, refused_comment(sha, removed.reason, verdict))
+            act.comment(repo.name, pr.number, not_back_comment(sha, removed.reason, verdict))
             return
         ok, why = approved_after_push(api, repo.name, pr, detail)
         if not ok:

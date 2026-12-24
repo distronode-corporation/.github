@@ -322,7 +322,13 @@ class RequeueCases(unittest.TestCase):
         self.assertTrue(body.startswith(rq.marker("failed", HEAD) + "\n"))
         self.assertIn("planned to put it back, but it was not back in the queue after 30 minutes", body)
         self.assertNotIn("tried", body)
-        self.assertIn("conflict", body)
+        # A failed call to GitHub ends here too, so no cause is stated as a fact.
+        self.assertIn("GitHub did not accept or confirm the add in that time", body)
+        self.assertIn("The watcher does not know why", body)
+        self.assertIn("Possible reasons: a conflict with the base branch,", body)
+        self.assertNotIn("refuse", body)
+        for word in ("token", "key", "permission"):
+            self.assertNotIn(word, body.lower())
 
     def test_the_stop_needs_no_approval_and_no_free_slot(self) -> None:
         f = self.never_landed()
