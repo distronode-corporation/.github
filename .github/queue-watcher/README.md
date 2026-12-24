@@ -122,7 +122,7 @@ Details, all in `requeue.py`:
 | --- | --- |
 | `QUEUE_WATCHER_CLIENT_ID` (variable) | The App's client ID. The job does not run until it is set. |
 | `QUEUE_WATCHER_PRIVATE_KEY` (Actions secret) | The App's private key. |
-| `QUEUE_WATCHER_DRY_RUN` (variable) | `all`, or comma-separated modules, that only log what they would do |
+| `QUEUE_WATCHER_DRY_RUN` (variable) | `all`, or comma-separated modules, that only log what they would do. No dry run: unset, `false`, `0`, `no` or `none`, in any letter case. With a space or anything else around it, such a value is a dry run of every module |
 | `dry_run` (workflow_dispatch input, on by default) | The whole run only logs |
 | `QUEUE_WATCHER_MODULES` (variable) | Comma-separated modules to run; default `requeue`. A list that names none fails the run |
 
@@ -151,7 +151,7 @@ alone. The workflow's `run-name` says the mode, since the list of runs shows it 
 
 | Run name | When | Counts |
 | --- | --- | --- |
-| `Queue watcher: live` | A schedule, or a dispatch with `dry_run` off, while `QUEUE_WATCHER_DRY_RUN` names no module | Yes |
+| `Queue watcher: live` | A schedule, or a dispatch with `dry_run` off, while `QUEUE_WATCHER_DRY_RUN` is unset or exactly `false`, `0`, `no` or `none` (any letter case) | Yes |
 | `Queue watcher: dry run` | Everything else | No |
 | Any other name | A run from before the run name existed, or one that cannot be read | No |
 

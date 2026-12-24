@@ -370,6 +370,10 @@ def _registry() -> dict[str, Callable[[], Module]]:
 
 MODULES = _registry
 
+# The only values of QUEUE_WATCHER_DRY_RUN that are no dry run, in any letter case and with
+# nothing around them: the workflow's `run-name` compares the same list and cannot trim.
+NO_DRY_RUN = ("", "false", "0", "no", "none")
+
 
 @dataclass
 class Config:
@@ -385,13 +389,14 @@ class Config:
         unknown = [m for m in mods if m not in known]
         if unknown:
             raise ValueError(f"unknown module(s): {', '.join(unknown)}; known: {', '.join(sorted(known))}")
-        raw = (env.get("QUEUE_WATCHER_DRY_RUN") or "").strip().lower()
-        if raw in ("all", "true", "1", "yes"):
-            dry = set(mods)
-        elif raw in ("", "false", "0", "no", "none"):
+        raw = (env.get("QUEUE_WATCHER_DRY_RUN") or "").lower()
+        names = {m.strip() for m in raw.split(",") if m.strip()}
+        if raw in NO_DRY_RUN:
             dry = set()
+        elif not names or raw.strip() in ("all", "true", "1", "yes", *NO_DRY_RUN):
+            dry = set(mods)  # a padded "off" too: the run is named a dry run, so it is one
         else:
-            dry = {m.strip() for m in raw.split(",") if m.strip()}
+            dry = names
             bad = dry - set(known)
             if bad:
                 raise ValueError(f"unknown module(s) in QUEUE_WATCHER_DRY_RUN: {', '.join(sorted(bad))}")

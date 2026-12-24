@@ -106,7 +106,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          DISPATCH_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          DISPATCH_DRY_RUN: ${{ github.event_name != 'schedule' && format('{0}', inputs.dry_run) != 'false' }}
           VAR_DRY_RUN: ${{ vars.QUEUE_WATCHER_DRY_RUN }}
           QUEUE_WATCHER_MODULES: ${{ vars.QUEUE_WATCHER_MODULES }}
         run: |

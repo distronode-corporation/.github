@@ -1069,8 +1069,26 @@ class Workflow(unittest.TestCase):
             "contains(fromJSON('[\"\", \"false\", \"0\", \"no\", \"none\"]'), format('{0}', vars.QUEUE_WATCHER_DRY_RUN)) "
             "&& 'live' || 'dry run' }}"))
         self.assertEqual((sc.LIVE_TITLE, sc.DRY_TITLE), ("Queue watcher: live", "Queue watcher: dry run"))
-        for off in json.loads(re.search(r"fromJSON\('(.*?)'\)", line)[1]):  # type: ignore[index]
-            self.assertEqual(qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": off}).dry_run, set(), off)
+        # The step reads the input the same way: only a `false` is no dry run.
+        self.assertIn("\n          DISPATCH_DRY_RUN: ${{ github.event_name != 'schedule' && "
+                      "format('{0}', inputs.dry_run) != 'false' }}\n", text)
+
+    def test_the_run_name_and_the_code_agree_on_the_variable(self) -> None:
+        """`contains` in an expression ignores letter case and trims nothing."""
+        listed = json.loads(re.search(r"fromJSON\('(.*?)'\)", WORKFLOW.read_text())[1])  # type: ignore[index]
+        self.assertEqual(sorted(listed), sorted(qw.NO_DRY_RUN))
+        for value, live in (
+            ("", True), ("false", True), ("False", True), ("FALSE", True), ("0", True), ("no", True), ("NO", True),
+            ("none", True), ("None", True),
+            (" ", False), (" false ", False), ("false ", False), ("\tno", False), ("none\n", False), (" 0", False),
+            (",", False), (" , ", False),
+            ("all", False), ("ALL", False), (" all ", False), ("true", False), ("True", False), ("1", False),
+            ("yes", False), ("requeue", False), (" requeue ", False), ("Requeue,", False),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(value.lower() in listed, live)
+                dry = qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": value}).dry_run
+                self.assertEqual(dry, set() if live else {"requeue"})
 
     def test_one_run_at_a_time(self) -> None:
         """What keeps two runs from both posting a notice, or both planning a re-queue."""
