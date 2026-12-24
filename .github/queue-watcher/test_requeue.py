@@ -8,11 +8,16 @@ import copy
 import io
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
+import urllib.parse
 from unittest import mock
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +33,7 @@ REPO = "octo/app"
 BOT = "queue-watcher[bot]"
 HEAD = "1" * 40
 GROUP = "2" * 40
+NOW = "2026-12-08T15:50:00Z"  # a run's time: minutes after the fixture's removal
 
 
 def fixture(name: str) -> Any:
@@ -110,10 +116,11 @@ class Fake:
         self.routes[f"/repos/{REPO}/issues/7/comments"].append({"user": {"login": login}, "body": body, "created_at": at})
 
 
-def run(fake: Fake, dry: bool = False) -> tuple[int, list[str], list[str]]:
+def run(fake: Fake, dry: bool = False, now: str = NOW) -> tuple[int, list[str], list[str]]:
     out: list[str] = []
     cfg = qw.Config(modules=["requeue"], dry_run={"requeue"} if dry else set())
-    status, log = qw.run(fake, cfg, BOT, out=out.append, plan=fake.plan)
+    with mock.patch.object(rq, "utc_now", lambda: sc.parse_time(now)):
+        status, log = qw.run(fake, cfg, BOT, out=out.append, plan=fake.plan)
     fake.mutations = [{"id": e["id"], "head": e["head"]} for e in fake.plan]
     return status, log, out
 
@@ -290,6 +297,122 @@ class RequeueCases(unittest.TestCase):
         self.assertEqual(f.mutations, [])
         self.assertEqual(f.labels(), ["needs-reapproval"])
 
+    def never_landed(self) -> Fake:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", HEAD), at="2026-12-08T15:45:00Z")
+        return f
+
+    def test_a_requeue_github_keeps_refusing_stops_with_one_notice(self) -> None:
+        """A run every 5 minutes for two hours, each one refused."""
+        f = self.never_landed()
+        plans = []
+        for minute in range(50, 170, 5):
+            now = f"2026-12-08T{15 + minute // 60}:{minute % 60:02}:00Z"
+            before = len(f.comments())
+            f.plan.clear()
+            status, _, _ = run(f, now=now)
+            self.assertEqual(status, 0)
+            plans.append(len(f.mutations))
+            for body in f.comments()[before:]:
+                f.my_comment(body, at=now)
+        self.assertEqual(plans, [1] * 5 + [0] * 19)  # 15:50 to 16:10, after the first at 15:45
+        self.assertEqual(f.labels(), ["queue-failed"])
+        [body] = f.comments()
+        self.assertTrue(body.startswith(rq.marker("failed", HEAD) + "\n"))
+        self.assertIn("planned to put it back, but it was not back in the queue after 30 minutes", body)
+        self.assertNotIn("tried", body)
+        # A failed call to GitHub ends here too, so no cause is stated as a fact.
+        self.assertIn("GitHub did not accept or confirm the add in that time", body)
+        self.assertIn("The watcher does not know why", body)
+        self.assertIn("Possible reasons: a conflict with the base branch,", body)
+        self.assertNotIn("refuse", body)
+        for word in ("token", "key", "permission"):
+            self.assertNotIn(word, body.lower())
+
+    def test_the_stop_needs_no_approval_and_no_free_slot(self) -> None:
+        f = self.never_landed()
+        f.detail["reviews"]["nodes"] = []
+        with mock.patch.object(qw, "MAX_REQUEUES", 0):
+            run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual((f.mutations, f.labels(), len(f.comments())), ([], ["queue-failed"], 1))
+
+    def test_the_stop_takes_the_reapproval_label_away(self) -> None:
+        f = self.never_landed()
+        f.detail["reviews"]["nodes"] = []
+        f.my_comment(rq.marker("reapproval", HEAD), at="2026-12-08T15:50:00Z")
+        f.prs[0]["labels"] = {"nodes": [{"name": "needs-reapproval"}, {"name": "other"}]}
+        run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual(f.deletes, [f"/repos/{REPO}/issues/7/labels/needs-reapproval"])
+        [body] = f.comments()
+        self.assertIn("A new approval does not start the tries again", body)
+
+    def test_the_stop_removes_no_label_that_is_not_there(self) -> None:
+        f = self.never_landed()
+        run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual((f.labels(), f.deletes), (["queue-failed"], []))
+
+    def test_the_stop_is_finished_by_the_next_run_when_the_label_cannot_be_removed(self) -> None:
+        """The comment carries the marker that ends it, so it goes last."""
+        f = self.never_landed()
+        f.prs[0]["labels"] = {"nodes": [{"name": "needs-reapproval"}]}
+        with mock.patch.object(f, "delete", side_effect=qw.ApiError("DELETE: HTTP 502")):
+            status, _, _ = run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual((status, f.comments()), (1, []))
+        run(f, now="2026-12-08T16:25:00Z")
+        self.assertEqual((len(f.deletes), len(f.comments())), (1, 1))
+
+    def test_a_marker_without_a_readable_time_stops(self) -> None:
+        for at in ("", "yesterday", "2026-12-08T15:45:00"):
+            f = self.never_landed()
+            f.routes[f"/repos/{REPO}/issues/7/comments"][0]["created_at"] = at
+            f.prs[0]["timelineItems"]["nodes"] = f.prs[0]["timelineItems"]["nodes"][-1:]
+            run(f)
+            self.assertEqual((f.mutations, f.labels()), ([], ["queue-failed"]), at)
+
+    def test_a_new_push_starts_over_after_the_stop(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.my_comment(rq.marker("requeued", "9" * 40), at="2026-12-08T10:00:00Z")
+        f.my_comment(rq.marker("failed", "9" * 40), at="2026-12-08T10:30:00Z")
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+        self.assertIn(rq.marker("requeued", HEAD), f.comments()[0])
+
+    def test_added_by_hand_after_the_stop_is_left_alone(self) -> None:
+        f = self.never_landed()
+        f.prs[0]["timelineItems"]["nodes"].append(
+            {"__typename": "AddedToMergeQueueEvent", "createdAt": "2026-12-08T16:30:00Z"})
+        run(f, now="2026-12-08T16:40:00Z")
+        self.assertEqual((f.mutations, f.posts), ([], []))
+
+    def test_an_overlapping_runs_stop_notice_is_not_repeated(self) -> None:
+        """Another run posts the notice after this one read the comments."""
+        f = self.never_landed()
+        get, reads = f.get, []
+
+        def racing(path: str) -> Any:
+            answer = get(path)
+            if "/issues/7/comments" in path:
+                reads.append(path)
+                if len(reads) == 1:
+                    f.my_comment(rq.marker("failed", HEAD), at="2026-12-08T16:19:59Z")
+            return answer
+
+        f.get = racing  # type: ignore[method-assign]
+        run(f, now="2026-12-08T16:20:00Z")
+        self.assertEqual(len(reads), 2)
+        self.assertEqual((f.mutations, f.posts), ([], []))
+
+    def test_a_dry_run_only_logs_the_stop(self) -> None:
+        f = self.never_landed()
+        _, log, _ = run(f, dry=True, now="2026-12-08T16:20:00Z")
+        self.assertEqual((f.mutations, f.posts), ([], []))
+        self.assertEqual(len([x for x in log if "[dry-run] would comment" in x]), 1)
+
+    def test_the_retries_end_well_before_the_self_check_calls_the_watcher_stale(self) -> None:
+        self.assertLessEqual(rq.RETRY_MINUTES, 30)
+
     def test_a_marker_in_the_same_second_as_the_add_counts_as_landed(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
@@ -333,7 +456,7 @@ class RequeueCases(unittest.TestCase):
     def test_more_than_100_reviews_are_all_read(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
-        bot_reviews = [{"state": "COMMENTED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "coderabbitai[bot]"}}] * 100
+        bot_reviews = [{"state": "COMMENTED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "coderabbitai", "__typename": "Bot"}}] * 100
         f.detail["reviews"] = {"pageInfo": {"hasPreviousPage": True, "startCursor": "c1"}, "nodes": bot_reviews}
         older = fixture("detail_node")["reviews"]["nodes"]
         gql = f.graphql
@@ -361,18 +484,49 @@ class RequeueCases(unittest.TestCase):
         f = Fake()
         f.set_reason("checks_timed_out")
         f.detail["reviews"]["nodes"] = [
-            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "someone"}},
-            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "contributor"}},
-            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "helper[bot]"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "someone", "__typename": "User"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "contributor", "__typename": "User"}},
+            {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": {"login": "helper", "__typename": "Bot"}},
         ]
         run(f)
         self.assertEqual(f.mutations, [])
+
+    def test_only_an_approval_by_a_user_counts(self) -> None:
+        """GraphQL names an app bot by its bare slug, so only the type tells it from a
+        person. Each of these has a code owner's login and write access."""
+        owner = {"login": "owner"}
+        for author in ({**owner, "__typename": "Bot"}, {**owner, "__typename": "Mannequin"},
+                       {**owner, "__typename": "Organization"}, {**owner, "__typename": "EnterpriseUserAccount"},
+                       {**owner, "__typename": "SomethingNew"}, {**owner, "__typename": None}, owner,
+                       {"__typename": "User"}, None):
+            for codeowners in (True, False):
+                f = Fake()
+                f.set_reason("checks_timed_out")
+                if not codeowners:
+                    del f.routes[f"/repos/{REPO}/contents/.github/CODEOWNERS"]
+                    f.routes[f"/repos/{REPO}/collaborators/owner/permission"] = {"permission": "admin"}
+                f.detail["reviews"]["nodes"] = [
+                    {"state": "APPROVED", "submittedAt": "2026-12-08T15:30:00Z", "author": author}]
+                run(f)
+                self.assertEqual((f.mutations, f.labels()), ([], ["needs-reapproval"]), (author, codeowners))
+
+    def test_a_bots_review_leaves_a_users_approval_standing(self) -> None:
+        f = Fake()
+        f.set_reason("checks_timed_out")
+        f.detail["reviews"]["nodes"].append({"state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T15:30:00Z",
+                                             "author": {"login": "owner", "__typename": "Bot"}})
+        run(f)
+        self.assertEqual(len(f.mutations), 1)
+
+    def test_every_review_query_asks_for_the_authors_type(self) -> None:
+        for query in (rq.REVIEWS_QUERY, rq.DETAIL_QUERY):
+            self.assertIn("nodes { state submittedAt author { login __typename } }", query)
 
     def test_owner_approval_later_dismissed_does_not_count(self) -> None:
         f = Fake()
         f.set_reason("checks_timed_out")
         f.detail["reviews"]["nodes"].append(
-            {"state": "DISMISSED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner"}})
+            {"state": "DISMISSED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner", "__typename": "User"}})
         run(f)
         self.assertEqual(f.mutations, [])
 
@@ -380,7 +534,7 @@ class RequeueCases(unittest.TestCase):
         f = Fake()
         f.set_reason("checks_timed_out")
         f.detail["reviews"]["nodes"].append(
-            {"state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner"}})
+            {"state": "CHANGES_REQUESTED", "submittedAt": "2026-12-08T15:21:00Z", "author": {"login": "owner", "__typename": "User"}})
         run(f)
         self.assertEqual(f.mutations, [])
 
@@ -509,13 +663,35 @@ class RequeueCases(unittest.TestCase):
     def main_output(self, f: Fake, dry: str) -> tuple[int, str, str, str]:
         with tempfile.TemporaryDirectory() as d:
             out_file, summary_file = Path(d) / "output", Path(d) / "summary"
-            env = {"GH_TOKEN": "t", "GITHUB_OUTPUT": str(out_file), "GITHUB_STEP_SUMMARY": str(summary_file),
-                   "QUEUE_WATCHER_MODULES": "requeue", "QUEUE_WATCHER_DRY_RUN": dry}
+            env = {"GH_TOKEN": "t", "APP_SLUG": "queue-watcher", "GITHUB_OUTPUT": str(out_file),
+                   "GITHUB_STEP_SUMMARY": str(summary_file), "QUEUE_WATCHER_MODULES": "requeue",
+                   "QUEUE_WATCHER_DRY_RUN": dry}
             stdout = io.StringIO()
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
                     contextlib.redirect_stdout(stdout):
                 status = qw.main()
             return status, out_file.read_text(), summary_file.read_text(), stdout.getvalue()
+
+    def test_without_its_own_name_the_run_stops_before_it_reads_anything(self) -> None:
+        for env in ({"GH_TOKEN": "t"}, {"GH_TOKEN": "t", "APP_SLUG": ""}):
+            f = Fake()
+            f.set_reason("checks_timed_out")
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
+                    contextlib.redirect_stdout(stdout):
+                status = qw.main()
+            self.assertEqual((status, f.gets, f.posts), (1, [], []))
+            self.assertIn("::error::APP_SLUG is empty", stdout.getvalue())
+
+    def test_a_module_list_that_names_none_stops_the_run(self) -> None:
+        for modules in (",", " ", " , ,"):
+            f, stdout = Fake(), io.StringIO()
+            env = {"GH_TOKEN": "t", "APP_SLUG": "queue-watcher", "QUEUE_WATCHER_MODULES": modules}
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
+                    contextlib.redirect_stdout(stdout):
+                status = qw.main()
+            self.assertEqual((status, f.gets), (1, []), modules)
+            self.assertIn("::error::QUEUE_WATCHER_MODULES names no module", stdout.getvalue())
 
     def test_dry_run_summary_lists_the_requeues_and_the_output_stays_empty(self) -> None:
         f = Fake()
@@ -544,7 +720,8 @@ class RequeueCases(unittest.TestCase):
         f.routes["/installation/repositories"]["repositories"].append({"full_name": "octo/gone", "default_branch": "main"})
         with tempfile.TemporaryDirectory() as d:
             out_file = Path(d) / "output"
-            env = {"GH_TOKEN": "t", "GITHUB_OUTPUT": str(out_file), "QUEUE_WATCHER_MODULES": "requeue"}
+            env = {"GH_TOKEN": "t", "APP_SLUG": "queue-watcher", "GITHUB_OUTPUT": str(out_file),
+                   "QUEUE_WATCHER_MODULES": "requeue"}
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(qw, "Http", lambda token: f), \
                     contextlib.redirect_stdout(io.StringIO()):
                 status = qw.main()
@@ -681,12 +858,18 @@ class SelfCheck(unittest.TestCase):
     WF = "/repos/octo/.github/actions/workflows/queue-watcher.yml"
     BOT = {"login": "github-actions[bot]", "type": "Bot"}
 
+    def a_run(self, minutes_ago: int, title: Any = "Queue watcher: live", event: str = "workflow_dispatch") -> dict[str, Any]:
+        at = (self.NOW - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"display_title": title, "event": event, "head_branch": "main", "updated_at": at, "created_at": at, "html_url": "https://x/1"}
+
     def fake(self, state: str = "active", finished: str | None = "2026-12-08T11:40:00Z",
              issues: list[dict[str, Any]] | None = None) -> Any:
         class F:
             def __init__(s) -> None:
                 s.posts: list[tuple[str, dict[str, Any]]] = []
                 s.patches: list[tuple[str, dict[str, Any]]] = []
+                s.gets: list[str] = []
+                s.runs = [dict(self.a_run(0), updated_at=finished, created_at=finished)] if finished else []
 
             def get(s, path: str) -> Any:
                 if path.startswith("/orgs/octo/repos"):
@@ -695,8 +878,12 @@ class SelfCheck(unittest.TestCase):
                 if "/rules/branches/" in path:
                     return [{"type": "merge_queue"}] if path.split("/")[3] in ("a", "b") else []
                 if path.startswith(self.WF + "/runs"):
-                    runs = [{"updated_at": finished, "created_at": finished, "html_url": "https://x/1"}] if finished else []
-                    return {"workflow_runs": runs}
+                    s.gets.append(path)
+                    q = {k: v[0] for k, v in urllib.parse.parse_qs(path.partition("?")[2]).items()}
+                    size, page = int(q["per_page"]), int(q.get("page", "1"))
+                    found = [r for r in s.runs if q.get("event") in (None, r["event"])
+                             and q.get("branch") in (None, r["head_branch"])]
+                    return {"workflow_runs": found[(page - 1) * size:page * size]}
                 if path == self.WF:
                     return {"state": state}
                 return issues or []
@@ -711,6 +898,118 @@ class SelfCheck(unittest.TestCase):
 
     def go(self, f: Any, listed: list[str] | None = None) -> int:
         return sc.run(f, "octo/.github", "queue-watcher.yml", 60, self.NOW, out=lambda _: None, listed=listed)
+
+    def seen(self, *runs: dict[str, Any]) -> tuple[int, str, Any]:
+        """(exit status, first text written, the API) for these runs, newest first."""
+        f = self.fake()
+        f.runs = list(runs)
+        status = self.go(f)
+        return status, f.posts[0][1]["body"] if f.posts else "", f
+
+    def test_a_dispatched_live_run_counts_however_old_the_scheduled_one_is(self) -> None:
+        for event in ("workflow_dispatch", "schedule"):
+            status, _, f = self.seen(self.a_run(5, event=event), self.a_run(500, event="schedule"))
+            self.assertEqual((status, f.posts), (0, []), event)
+
+    def test_a_dry_run_never_counts(self) -> None:
+        status, text, _ = self.seen(self.a_run(5, sc.DRY_TITLE), self.a_run(500, event="schedule"))
+        self.assertEqual(status, 1)
+        self.assertIn("500 minutes ago", text)
+        self.assertIn("Newer successful runs that do not count: 1 dry run, 0 that do not say", text)
+        self.assertEqual(self.seen(self.a_run(5, sc.DRY_TITLE))[0], 1)
+
+    def test_a_rerun_does_not_make_an_old_run_new(self) -> None:
+        """A re-run renews `updated_at`; the watcher has not run since `created_at`."""
+        rerun = dict(self.a_run(180), updated_at=self.a_run(5)["updated_at"])
+        status, text, _ = self.seen(rerun)
+        self.assertEqual(status, 1)
+        self.assertIn("started 180 minutes ago", text)
+
+    def test_a_run_of_another_branch_does_not_count(self) -> None:
+        status, text, _ = self.seen(dict(self.a_run(5), head_branch="try-it"), self.a_run(180))
+        self.assertEqual(status, 1)
+        self.assertIn("180 minutes ago", text)
+
+    def test_a_scheduled_dry_run_does_not_count_either(self) -> None:
+        self.assertEqual(self.seen(self.a_run(5, sc.DRY_TITLE, event="schedule"))[0], 1)
+
+    def test_a_run_whose_mode_cannot_be_read_does_not_count(self) -> None:
+        for title in ("Queue watcher", "", None, "queue watcher: live", "Queue watcher: live ", "Queue watcher: ", 7):
+            status, text, _ = self.seen(self.a_run(5, title))
+            self.assertEqual(status, 1, title)
+            self.assertIn("0 dry runs, 1 that does not say", text)
+        nameless = self.a_run(5)
+        del nameless["display_title"]
+        self.assertEqual(self.seen(nameless)[0], 1)
+
+    def test_just_after_the_run_name_is_added(self) -> None:
+        """Runs from before it have no mode: not healthy, and the text says what to do.
+        The first live run after it is enough."""
+        before = [self.a_run(m, "Queue watcher") for m in range(3, 60, 5)]
+        status, text, _ = self.seen(*before)
+        self.assertEqual(status, 1)
+        self.assertIn("has no successful live run", text)
+        self.assertIn("start this check again once a live run has finished", text)
+        self.assertEqual(self.seen(self.a_run(1), *before)[0], 0)
+
+    def test_many_dry_runs_first_are_read_past(self) -> None:
+        status, _, f = self.seen(*[self.a_run(1, sc.DRY_TITLE)] * 250, self.a_run(20))
+        self.assertEqual((status, len(f.gets)), (0, 3))
+
+    def test_the_search_is_bounded(self) -> None:
+        status, text, f = self.seen(*[self.a_run(1, sc.DRY_TITLE)] * 1200, self.a_run(20))
+        self.assertEqual((status, len(f.gets)), (1, sc.MAX_RUN_PAGES))
+        self.assertIn("1000 dry runs", text)
+
+    def test_an_unexpected_answer_is_no_verdict(self) -> None:
+        f = self.fake(issues=[{"number": 5, "body": sc.MARK, "user": self.BOT}])
+        get = f.get
+        f.get = lambda path: {"message": "?"} if "/runs?" in path else get(path)
+        self.assertEqual((self.go(f), f.posts, f.patches), (1, [], []))
+
+    def test_the_readme_example_looks_for_the_same_title(self) -> None:
+        text = (HERE / "README.md").read_text()
+        self.assertIn(f'select(.display_title == "{sc.LIVE_TITLE}")', text)
+        self.assertIn("/runs?branch=main&status=success&per_page=100&page=$page", text)
+        self.assertIn("[0].created_at", text)
+        self.assertNotIn("updated_at", text)
+        self.assertNotIn("event=schedule", text)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("jq"), "needs bash and jq")
+    def test_the_readme_example_answers_like_the_self_check(self) -> None:
+        """Runs the example with a `gh` that serves the pages from files."""
+        block = re.search(r"```yaml\n(.*?)```", (HERE / "README.md").read_text(), re.S)
+        assert block
+        script = textwrap.dedent(block[1].split("run: |\n", 1)[1])
+        now = datetime.now(timezone.utc)
+
+        def a_run(minutes_ago: int, title: str) -> dict[str, str]:
+            return {"display_title": title, "created_at": (now - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+        dry, live = a_run(1, sc.DRY_TITLE), a_run(20, sc.LIVE_TITLE)
+        for name, state, runs, status, said, pages in (
+            ("live first", "active", [live], 0, "started 20 minutes ago", 1),
+            ("behind 250 dry runs", "active", [dry] * 250 + [live], 0, "started 20 minutes ago", 3),
+            ("too old", "active", [a_run(180, sc.LIVE_TITLE)], 1, "::error::", 1),
+            ("no run", "active", [], 1, "has no successful live run", 1),
+            ("only dry runs", "active", [dry] * 100, 1, "has no successful live run", 2),
+            ("past the limit", "active", [dry] * 1100 + [live], 1, "has no successful live run", sc.MAX_RUN_PAGES),
+            ("disabled", "disabled_manually", [live], 1, "is disabled_manually", 0),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                for page in range(1, 13):
+                    (Path(d) / f"{page}.json").write_text(json.dumps({"workflow_runs": runs[(page - 1) * 100:page * 100]}))
+                gh = Path(d) / "gh"
+                gh.write_text(f'#!/bin/bash\ncase "$2" in\n  *page=*) echo x >> "{d}/calls"; cat "{d}/${{2##*page=}}.json" ;;\n'
+                              f"  *) echo {state} ;;\nesac\n")
+                gh.chmod(0o755)
+                r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                                   env={"PATH": f"{d}:{os.environ['PATH']}", "OWNER": "octo"})
+                calls = Path(d) / "calls"
+                self.assertEqual((r.returncode, r.stderr), (status, ""), r.stdout)
+                self.assertIn(said, r.stdout)
+                self.assertNotRegex(r.stdout, r"\d{7} minutes")  # never an age since 1970
+                self.assertEqual(len(calls.read_text().split()) if calls.exists() else 0, pages)
 
     def test_someone_elses_issue_with_the_marker_is_not_touched(self) -> None:
         f = self.fake(finished="2026-12-08T09:00:00Z", issues=[{"number": 4, "body": sc.MARK, "user": {"login": "mallory", "type": "User"}}])
@@ -800,6 +1099,45 @@ class Workflow(unittest.TestCase):
                 self.assertRegex(line, r"@[0-9a-f]{40} # v\d")
         self.assertNotIn("secrets: inherit", text)
         self.assertIn("cron: '*/5 * * * *'", text)
+
+    def test_the_run_name_says_the_mode(self) -> None:
+        """What the self-check reads. `live` is said only for a schedule, or a dispatch
+        with `dry_run` off, and only for a variable value that queue_watcher.py reads as
+        no dry run; everything else says `dry run`."""
+        text = WORKFLOW.read_text()
+        name = re.search(r"\nrun-name: >-\n((?:  .*\n)+)", text)
+        assert name
+        line = " ".join(name[1].split())
+        self.assertEqual(line, (
+            "Queue watcher: ${{ (github.event_name == 'schedule' || "
+            "(github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) == 'false')) && "
+            "contains(fromJSON('[\"\", \"false\", \"0\", \"no\", \"none\"]'), format('{0}', vars.QUEUE_WATCHER_DRY_RUN)) "
+            "&& 'live' || 'dry run' }}"))
+        self.assertEqual((sc.LIVE_TITLE, sc.DRY_TITLE), ("Queue watcher: live", "Queue watcher: dry run"))
+        # The step reads the input the same way: only a `false` is no dry run.
+        self.assertIn("\n          DISPATCH_DRY_RUN: ${{ github.event_name != 'schedule' && "
+                      "format('{0}', inputs.dry_run) != 'false' }}\n", text)
+
+    def test_the_run_name_and_the_code_agree_on_the_variable(self) -> None:
+        """`contains` in an expression ignores letter case and trims nothing."""
+        listed = json.loads(re.search(r"fromJSON\('(.*?)'\)", WORKFLOW.read_text())[1])  # type: ignore[index]
+        self.assertEqual(sorted(listed), sorted(qw.NO_DRY_RUN))
+        for value, live in (
+            ("", True), ("false", True), ("False", True), ("FALSE", True), ("0", True), ("no", True), ("NO", True),
+            ("none", True), ("None", True),
+            (" ", False), (" false ", False), ("false ", False), ("\tno", False), ("none\n", False), (" 0", False),
+            (",", False), (" , ", False),
+            ("all", False), ("ALL", False), (" all ", False), ("true", False), ("True", False), ("1", False),
+            ("yes", False), ("requeue", False), (" requeue ", False), ("Requeue,", False),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(value.lower() in listed, live)
+                dry = qw.Config.from_env({"QUEUE_WATCHER_DRY_RUN": value}).dry_run
+                self.assertEqual(dry, set() if live else {"requeue"})
+
+    def test_one_run_at_a_time(self) -> None:
+        """What keeps two runs from both posting a notice, or both planning a re-queue."""
+        self.assertIn("\nconcurrency:\n  group: queue-watcher\n  cancel-in-progress: false\n", WORKFLOW.read_text())
 
     @staticmethod
     def mints(text: str) -> list[tuple[str, str, list[str]]]:

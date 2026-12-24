@@ -24,7 +24,14 @@ A re-queue is planned here and sent by the workflow's `requeue` job (enqueue.py)
 the `requeued` marker is written. A re-queue counts as done once the pull request was
 added to the queue after its marker; a marker with no add after it (the `requeue` job
 failed, or GitHub refused) is tried again at the next run, with the same checks and no
-new comment.
+new comment, until the marker is RETRY_MINUTES old. Then the pull request gets the label
+`queue-failed` and one comment saying so, loses `needs-reapproval` if it has it, and
+nothing more happens at that commit. The marker's own age is the limit, so no try has
+to be counted or written down.
+
+Two runs never overlap (the workflow's `concurrency` group), which is what keeps a
+comment from being posted twice: GitHub has no "comment once". Before the notice that
+ends the retries, the App's comments are read again all the same.
 
 When the head commit was pushed: the review's `commit` field is not used, because after a
 force-push the API can report an approval of an older head against the new one. The push
@@ -37,7 +44,8 @@ Who counts as a code owner: every user named in the base branch's CODEOWNERS (th
 `.github/`, root and `docs/` locations, in GitHub's order). A team entry cannot be
 expanded with this App's permissions, so a team member's approval does not count; and a
 repository with no CODEOWNERS user entry counts anyone with write access. The author's
-own review and a bot's never count.
+own review never counts, and only a review whose author GitHub calls a `User` does: not
+a bot's, a deleted account's or any other type's.
 """
 
 from __future__ import annotations
@@ -46,6 +54,7 @@ import base64
 import re
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from queue_watcher import MAX_PAGES, Actions, Api, ApiError, PullRequest, QueueEvent, Repo, get_pages
@@ -53,6 +62,10 @@ from queue_watcher import MAX_PAGES, Actions, Api, ApiError, PullRequest, QueueE
 RETRYABLE_REASONS = {"checks_timed_out"}
 WATCHED_REASONS = {"checks_timed_out", "failed_checks"}
 FAILED = {"failure", "cancelled", "timed_out", "startup_failure", "action_required"}
+# How long a re-queue that never landed is planned again: about six tries at a run every
+# 5 minutes. A refused try fails its run, so this stays well below the hour without a
+# successful run after which the self-check reports the watcher itself.
+RETRY_MINUTES = 30
 CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
 
 LABEL_FAILED = ("queue-failed", "d73a4a", "The merge queue removed this pull request for a failed check")
@@ -66,7 +79,7 @@ query($id: ID!, $before: String) {
     ... on PullRequest {
       reviews(last: 100, before: $before) {
         pageInfo { hasPreviousPage startCursor }
-        nodes { state submittedAt author { login } }
+        nodes { state submittedAt author { login __typename } }
       }
     }
   }
@@ -80,7 +93,7 @@ query($id: ID!) {
       headRefOid
       reviews(last: 100) {
         pageInfo { hasPreviousPage startCursor }
-        nodes { state submittedAt author { login } }
+        nodes { state submittedAt author { login __typename } }
       }
       timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) {
         nodes { ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } } }
@@ -189,10 +202,13 @@ def approved_after_push(api: Api, repo: str, pr: PullRequest, detail: Detail) ->
         return False, "the time of the last push could not be established"
     latest: dict[str, dict[str, Any]] = {}
     for r in detail.reviews:
-        login = ((r.get("author") or {}).get("login") or "")
+        author = r.get("author") or {}
+        login = author.get("login") or ""
         if r.get("state") not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED") or not r.get("submittedAt"):
             continue
-        if not login or login == pr.author or login.endswith("[bot]"):
+        # By type, never by name: GraphQL gives an app bot's bare slug, without the
+        # `[bot]` REST adds. A deleted account, or a type this does not know, is no User.
+        if author.get("__typename") != "User" or not login or login == pr.author:
             continue
         if login not in latest or r["submittedAt"] > latest[login]["submittedAt"]:
             latest[login] = r
@@ -294,6 +310,32 @@ def failure_comment(sha: str, reason: str, verdict: Verdict, repeat: bool) -> st
     return "\n".join(lines)
 
 
+def not_back_comment(sha: str, reason: str, verdict: Verdict) -> str:
+    return "\n".join([
+        marker("failed", sha),
+        f"The merge queue removed this pull request (`{reason}`, {verdict.kind}) at `{sha[:12]}`. The watcher "
+        f"planned to put it back, but it was not back in the queue after {RETRY_MINUTES} minutes: GitHub did not "
+        "accept or confirm the add in that time. The watcher has stopped at this commit.",
+        "",
+        "The watcher does not know why. Possible reasons: a conflict with the base branch, a branch rule the pull "
+        "request does not meet, or a temporary failure. Push a fix if it needs one, or add it to the queue by hand. "
+        "A new approval does not start the tries again.",
+    ])
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def retries_over(since: str) -> bool:
+    """Whether a re-queue planned at `since` has had its RETRY_MINUTES. A time that cannot
+    be read counts as over: better one notice than retries without an end."""
+    try:
+        return utc_now() - datetime.fromisoformat(since) >= timedelta(minutes=RETRY_MINUTES)
+    except (ValueError, TypeError):
+        return True
+
+
 class Requeue:
     name = "requeue"
 
@@ -331,7 +373,7 @@ class Requeue:
         # A re-queue planned at this commit landed if the pull request was added to the
         # queue after its marker (or in the same second: the add before the marker came
         # before the removal, so it is always strictly older); one that never landed is
-        # tried again below.
+        # tried again below, for RETRY_MINUTES.
         requeued_at = marks.get(("requeued", sha))
         added = pr.last("added")
         landed = requeued_at is not None and added is not None and added.at >= requeued_at
@@ -339,6 +381,17 @@ class Requeue:
             repeat = verdict.kind != "failure"
             act.label(repo.name, pr.number, *LABEL_FAILED)
             act.comment(repo.name, pr.number, failure_comment(sha, removed.reason, verdict, repeat))
+            return
+        if requeued_at is not None and retries_over(requeued_at):
+            if ("failed", sha) in my_markers(api, repo.name, pr.number, bot):
+                out(f"{where}: another run has just said why the re-queue stopped")
+                return
+            act.label(repo.name, pr.number, *LABEL_FAILED)
+            # An approval changes nothing now. Before the comment, whose marker is the
+            # last word at this commit: a write that fails here is repeated next run.
+            if LABEL_REAPPROVE[0] in pr.labels:
+                act.unlabel(repo.name, pr.number, LABEL_REAPPROVE[0])
+            act.comment(repo.name, pr.number, not_back_comment(sha, removed.reason, verdict))
             return
         ok, why = approved_after_push(api, repo.name, pr, detail)
         if not ok:

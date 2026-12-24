@@ -62,7 +62,7 @@ def main(env: dict[str, str], api_for=Http, listed: list[str] | None = None) -> 
     try:
         api_for(token).graphql(ENQUEUE_MUTATION, {"id": pr_id, "head": head})
     except ApiError as e:
-        print(f"::error::{full}#{number}: the merge queue refused the re-queue: {e}")
+        print(f"::error::{full}#{number}: GitHub did not accept or confirm the re-queue: {e}")
         return 1
     print(f"{full}#{number}: re-queued at {head[:12]}")
     return 0

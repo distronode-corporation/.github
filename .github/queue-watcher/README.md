@@ -68,6 +68,7 @@ add:
 | `failed_checks`, and every check that had failed by the removal was a GitHub Actions job cancelled before any runner ran a step of it (capacity) | Same as a timeout |
 | `failed_checks`, anything else | Label `queue-failed`, and one comment listing the failed checks with links to their logs |
 | A second timeout or capacity removal at a commit it already re-queued | No re-queue; the same one-time notice as a real failure |
+| A re-queue that is still not in the queue 30 minutes after it was planned | No more tries at that commit; label `queue-failed` and one comment saying so; the label `needs-reapproval` is removed |
 | Approval missing or older than the last push | Label `needs-reapproval` and one comment; the next run re-queues once a code owner approves |
 | `manual`, `merged`, a merge conflict, anything else | Nothing |
 | Already back in the queue, or a draft | Nothing |
@@ -84,7 +85,9 @@ Details, all in `requeue.py`:
   unknown and no approval counts.
 - **Who can approve.** Users named in the base branch's CODEOWNERS. A team entry cannot be
   expanded with the App's permissions, so a team member's approval does not count. With
-  no CODEOWNERS user entry, anyone with write access counts. Never the author, never a bot.
+  no CODEOWNERS user entry, anyone with write access counts. Never the author, and
+  only an account GitHub gives the type `User`: never a bot, a deleted account or any
+  other type.
 - **What failed.** The entry's last merge group: its GitHub Actions jobs (with their
   steps) and any other app's check runs, counting only what completed by the time of the
   removal. Jobs still running then were cancelled by the removal and do not count. A
@@ -96,11 +99,18 @@ Details, all in `requeue.py`:
   landed in between. A re-queue counts as done once the pull request was added to the
   queue after its marker. If the `requeue` leg failed or GitHub refused, the next run sees
   a marker with no add after it and plans the re-queue again (same checks, no new
-  comment). At most `MAX_REQUEUES` (20) re-queues are planned per run, and each run starts
+  comment) until the marker is `RETRY_MINUTES` (30) old, about six tries. Then it posts
+  the one-time notice, with or without an approval, and does nothing more at that commit:
+  a new approval does not start the tries again, a new push starts over, and anyone who
+  may can still add it to the queue by hand. At most `MAX_REQUEUES` (20) re-queues are
+  planned per run, and each run starts
   its pass at a different repository (by run number), so one repository's retries cannot
   take every slot run after run. A dry run sends none to the `requeue` job, so it does
   not run and no write token is minted; the log and the step summary instead count and
   list the re-queues a live run would plan (same cap, same one per head commit).
+- **Never the same comment twice.** GitHub has no "comment once", so runs must not
+  overlap: the workflow's `concurrency` group allows one at a time (a test pins it). The
+  notice that ends the retries also reads the App's comments again just before it.
 - **Reading everything.** Every review page (review bots write many), up to
   `MAX_PAGES` (20) pages of 100, and every attempt of each job and check run, so a re-run
   after the removal cannot hide a failure. A pull request past that cap is not acted on:
@@ -112,28 +122,53 @@ Details, all in `requeue.py`:
 | --- | --- |
 | `QUEUE_WATCHER_CLIENT_ID` (variable) | The App's client ID. The job does not run until it is set. |
 | `QUEUE_WATCHER_PRIVATE_KEY` (Actions secret) | The App's private key. |
-| `QUEUE_WATCHER_DRY_RUN` (variable) | `all`, or comma-separated modules, that only log what they would do |
+| `QUEUE_WATCHER_DRY_RUN` (variable) | `all`, or comma-separated modules, that only log what they would do. No dry run: unset, `false`, `0`, `no` or `none`, in any letter case. With a space or anything else around it, such a value is a dry run of every module |
 | `dry_run` (workflow_dispatch input, on by default) | The whole run only logs |
-| `QUEUE_WATCHER_MODULES` (variable) | Comma-separated modules to run; default `requeue` |
+| `QUEUE_WATCHER_MODULES` (variable) | Comma-separated modules to run; default `requeue`. A list that names none fails the run |
 
 ## Adding a module
 
 A module is a class with a `name` and a `run(api, repo, act, bot, out)` method, added to
 `_registry()` in `queue_watcher.py`. The runner reads each repository's open pull requests
 once and hands them to every enabled module, each with its own `Actions` object and its
-own dry-run switch. A module that needs a new kind of write adds it to `Actions` (so the
+own dry-run switch. The run name says `live` only when no module is in dry run. A module that needs a new kind of write adds it to `Actions` (so the
 dry-run log covers it) and lists the App permission it needs here.
 
 ## Is it still running?
 
 `.github/workflows/queue-watcher-selfcheck.yml` runs weekly. It opens an issue (or
 comments on the open one) and fails when the watcher workflow is not active, has no
-successful scheduled run in the last hour, or `repos.txt` has drifted from the
+successful live run started in the last hour, or `repos.txt` has drifted from the
 organization's merge-queue repositories; it closes the issue when all is well again. It
 runs even while the watcher is switched off: before the watcher has ever run it passes
 quietly, and after that a missing `QUEUE_WATCHER_CLIENT_ID` is reported like any other
 stop. Only an open issue opened by `github-actions[bot]` (type Bot, the job's own token)
 with the self-check marker counts as its issue.
+
+A live run is one of `main` that acted on the queues, scheduled or dispatched. GitHub
+starts the scheduled runs hours apart at times, so the check does not look for them
+alone. The workflow's `run-name` says the mode, since the list of runs shows it nowhere else:
+
+| Run name | When | Counts |
+| --- | --- | --- |
+| `Queue watcher: live` | A schedule, or a dispatch with `dry_run` off, while `QUEUE_WATCHER_DRY_RUN` is unset or exactly `false`, `0`, `no` or `none` (any letter case) | Yes |
+| `Queue watcher: dry run` | Everything else | No |
+| Any other name | A run from before the run name existed, or one that cannot be read | No |
+
+GitHub makes the name before the run reads its mode. So a run named live can still be a dry
+run if `QUEUE_WATCHER_DRY_RUN` was set while it waited, or, since GitHub does not say
+whether a re-run gets a new name, if it was re-run after that. The age is counted from
+when the run was created, which a re-run does not change.
+
+The check reads back past runs that do not count, up to the 1,000 runs GitHub returns.
+Just after the run name is added, no run has it yet: until the first live run has finished
+(minutes, if runs are dispatched every 5 minutes), the check reports the watcher and says
+that the older runs do not state their mode. Start it by hand after that run; it then
+passes and closes its issue.
+
+A re-queue GitHub refuses fails its run on purpose. The retries for one pull request end
+after 30 minutes, inside the self-check's hour, and the run that stops them succeeds: so
+one stuck pull request is reported on that pull request, not as a stopped watcher.
 
 Its blind spot: GitHub disables every schedule of a public repository after 60 days
 without activity, the self-check's own schedule included, and a disabled workflow cannot
@@ -142,7 +177,7 @@ the same age check against this repository's watcher. This repository is public,
 read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
 
 ```yaml
-      - name: The organization's queue watcher ran in the last hour
+      - name: The organization's queue watcher ran live in the last hour
         env:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
@@ -150,11 +185,27 @@ read needs only that workflow's own `GITHUB_TOKEN` (no extra permission):
           set -euo pipefail
           wf="repos/$OWNER/.github/actions/workflows/queue-watcher.yml"
           state=$(gh api "$wf" --jq .state)
-          last=$(gh api "$wf/runs?status=success&event=schedule&per_page=1" --jq '.workflow_runs[0].updated_at // ""')
-          age=$(( ($(date +%s) - $(date -d "${last:-1970-01-01T00:00:00Z}" +%s)) / 60 ))
-          echo "queue watcher: $state, last success $age minutes ago"
-          if [ "$state" != active ] || [ "$age" -gt 60 ]; then
-            echo "::error::The queue watcher is $state; last successful run $age minutes ago."
+          if [ "$state" != active ]; then
+            echo "::error::The queue watcher's workflow is $state, not active."
+            exit 1
+          fi
+          # Only a run that says it was live: not a dry run, nor one that says neither.
+          # GitHub returns at most 1,000 runs for this search: 10 pages of 100.
+          last=""
+          for page in {1..10}; do
+            runs=$(gh api "$wf/runs?branch=main&status=success&per_page=100&page=$page")
+            last=$(jq -r '[.workflow_runs[] | select(.display_title == "Queue watcher: live")][0].created_at // ""' <<< "$runs")
+            count=$(jq '.workflow_runs | length' <<< "$runs")
+            if [ -n "$last" ] || [ "$count" -lt 100 ]; then break; fi
+          done
+          if [ -z "$last" ]; then
+            echo "::error::The queue watcher has no successful live run among its newest successful runs (up to 1,000)."
+            exit 1
+          fi
+          age=$(( ($(date +%s) - $(date -d "$last" +%s)) / 60 ))
+          echo "The queue watcher's last successful live run started $age minutes ago."
+          if [ "$age" -gt 60 ]; then
+            echo "::error::The queue watcher's last successful live run started $age minutes ago (limit 60)."
             exit 1
           fi
 ```

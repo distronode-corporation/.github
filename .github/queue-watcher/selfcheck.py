@@ -3,12 +3,18 @@
 
     python3 selfcheck.py
 
-Reads the watcher workflow's state and its newest successful scheduled run, and compares
+Reads the watcher workflow's state and its newest successful live run, and compares
 repos.txt with the organization's public repositories that have a merge queue rule. When
 the workflow is not `active`, that run is older than MAX_AGE_MINUTES (default 60), or the
-list has drifted, it opens
-an issue in this repository (or comments on the open one) and exits 1, so the run is red
-too. When the watcher is healthy again it closes that issue.
+list has drifted, it opens an issue in this repository (or comments on the open one) and
+exits 1, so the run is red too. When the watcher is healthy again it closes that issue.
+
+A live run is one of `main` that acted on the queues, scheduled or dispatched: GitHub
+starts the scheduled runs hours apart, so most runs may be dispatched. The run's name says
+it (LIVE_TITLE, exactly). A dry run does not count, nor does a run whose name says neither,
+such as one from before the workflow had a `run-name`: with only those in the last hour
+the watcher is reported, never called healthy. The name is made before the run reads its
+mode, so a run can be a dry run under the name live if the variable changed in between.
 
 What it cannot see: GitHub disables every schedule of a public repository after 60 days
 without activity in it, this one included, and a disabled workflow never runs to report
@@ -34,10 +40,44 @@ from queue_watcher import ApiError, Http, get_pages, has_merge_queue, load_repo_
 TITLE = "Queue watcher needs attention"
 MARK = "<!-- queue-watcher:selfcheck -->"
 BOT = "github-actions[bot]"
+# The two run names of queue-watcher.yml (its `run-name`), the only place where the list
+# of runs says whether a run was a dry run.
+LIVE_TITLE = "Queue watcher: live"
+DRY_TITLE = "Queue watcher: dry run"
+# GitHub returns at most 1,000 runs for a search by status: 10 pages of 100.
+MAX_RUN_PAGES = 10
 
 
 def parse_time(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def newest_live_run(api: Any, repo: str, workflow: str) -> tuple[dict[str, Any] | None, str]:
+    """The newest successful live run of `main`, or None, and what was passed over before it."""
+    dry = unknown = 0
+    live = None
+    for page in range(1, MAX_RUN_PAGES + 1):
+        data = api.get(f"/repos/{repo}/actions/workflows/{workflow}/runs?branch=main&status=success&per_page=100&page={page}")
+        batch = (data or {}).get("workflow_runs")
+        if not isinstance(batch, list):
+            raise ApiError(f"GET the runs of {workflow}: unexpected response")
+        for r in batch:
+            if r.get("display_title") == LIVE_TITLE:
+                live = r
+                break
+            if r.get("display_title") == DRY_TITLE:
+                dry += 1
+            else:
+                unknown += 1
+        if live or len(batch) < 100:
+            break
+    if not dry and not unknown:
+        return live, ""
+    note = (f" Newer successful runs that do not count: {dry} dry run{'' if dry == 1 else 's'}, "
+            f"{unknown} that {'does' if unknown == 1 else 'do'} not say whether they were one.")
+    if unknown:
+        note += " If the workflow's run name was only just added, start this check again once a live run has finished."
+    return live, note
 
 
 def health(api: Any, repo: str, workflow: str, max_age: int, now: datetime,
@@ -54,16 +94,16 @@ def health(api: Any, repo: str, workflow: str, max_age: int, now: datetime,
     state = wf.get("state") or "unknown"
     if state != "active":
         return False, f"The workflow `{workflow}` is `{state}`, not `active`. Enable it from the Actions tab."
-    runs = (api.get(f"/repos/{repo}/actions/workflows/{workflow}/runs?status=success&event=schedule&per_page=1") or {})
-    latest = (runs.get("workflow_runs") or [None])[0]
+    latest, note = newest_live_run(api, repo, workflow)
     if not latest:
-        return False, f"`{workflow}` has no successful scheduled run."
-    when = parse_time(latest.get("updated_at") or latest["created_at"])
+        return False, f"`{workflow}` has no successful live run.{note}"
+    # Not `updated_at`: a re-run of one of its jobs renews that, and watches nothing.
+    when = parse_time(latest["created_at"])
     age = int((now - when).total_seconds() // 60)
     if age > max_age:
-        return False, (f"The newest successful scheduled run of `{workflow}` finished {age} minutes ago "
-                       f"(limit {max_age}): {latest.get('html_url', '')}")
-    return True, f"`{workflow}` is active; its newest successful scheduled run finished {age} minutes ago."
+        return False, (f"The newest successful live run of `{workflow}` started {age} minutes ago "
+                       f"(limit {max_age}): {latest.get('html_url', '')}{note}")
+    return True, f"`{workflow}` is active; its newest successful live run started {age} minutes ago."
 
 
 def drift(api: Any, org: str, listed: list[str]) -> str:

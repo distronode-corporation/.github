@@ -22,8 +22,8 @@ Modules (MODULES below). Each one has its own enable and dry-run switch:
 
 - `requeue`: a pull request the queue removed for a timeout, or for a check that GitHub
   cancelled before any runner picked it up (capacity), is put back once per head commit,
-  if a code owner approved it after its last push. Anything else that failed gets one
-  notice. See requeue.py.
+  if a code owner approved it after its last push. Anything else that failed, and a
+  re-queue GitHub keeps refusing, gets one notice. See requeue.py.
 
 Hard limits, for every module and every version: the watcher never approves, merges,
 pushes, creates a ref, tag or release, edits code or files, or touches a secret. The App's permissions are the second
@@ -370,6 +370,10 @@ def _registry() -> dict[str, Callable[[], Module]]:
 
 MODULES = _registry
 
+# The only values of QUEUE_WATCHER_DRY_RUN that are no dry run, in any letter case and with
+# nothing around them: the workflow's `run-name` compares the same list and cannot trim.
+NO_DRY_RUN = ("", "false", "0", "no", "none")
+
 
 @dataclass
 class Config:
@@ -380,16 +384,19 @@ class Config:
     def from_env(cls, env: dict[str, str]) -> "Config":
         known = MODULES()
         mods = list(dict.fromkeys(m.strip() for m in (env.get("QUEUE_WATCHER_MODULES") or "requeue").split(",") if m.strip()))
+        if not mods:
+            raise ValueError(f"QUEUE_WATCHER_MODULES names no module; known: {', '.join(sorted(known))}")
         unknown = [m for m in mods if m not in known]
         if unknown:
             raise ValueError(f"unknown module(s): {', '.join(unknown)}; known: {', '.join(sorted(known))}")
-        raw = (env.get("QUEUE_WATCHER_DRY_RUN") or "").strip().lower()
-        if raw in ("all", "true", "1", "yes"):
-            dry = set(mods)
-        elif raw in ("", "false", "0", "no", "none"):
+        raw = (env.get("QUEUE_WATCHER_DRY_RUN") or "").lower()
+        names = {m.strip() for m in raw.split(",") if m.strip()}
+        if raw in NO_DRY_RUN:
             dry = set()
+        elif not names or raw.strip() in ("all", "true", "1", "yes", *NO_DRY_RUN):
+            dry = set(mods)  # a padded "off" too: the run is named a dry run, so it is one
         else:
-            dry = {m.strip() for m in raw.split(",") if m.strip()}
+            dry = names
             bad = dry - set(known)
             if bad:
                 raise ValueError(f"unknown module(s) in QUEUE_WATCHER_DRY_RUN: {', '.join(sorted(bad))}")
@@ -459,7 +466,10 @@ def main() -> int:
         print(f"::error::{e}")
         return 1
     slug = os.environ.get("APP_SLUG", "")
-    bot = f"{slug}[bot]" if slug else ""
+    if not slug:
+        print("::error::APP_SLUG is empty. The watcher needs its own name to find its comments.")
+        return 1
+    bot = f"{slug}[bot]"
     print(f"modules: {', '.join(config.modules)}; dry-run: {', '.join(sorted(config.dry_run)) or 'none'}")
     plan: list[dict[str, Any]] = []
     would: list[dict[str, Any]] = []

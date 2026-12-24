@@ -1,7 +1,7 @@
 name: Queue watcher self-check
 
-# Weekly: is the queue watcher (queue-watcher.yml) still active, with a successful
-# scheduled run in the last hour, and does `.github/queue-watcher/repos.txt` still match
+# Weekly: is the queue watcher (queue-watcher.yml) still active, with a successful live
+# run (not a dry run; however it was started) in the last hour, and does `.github/queue-watcher/repos.txt` still match
 # the organization's public repositories with a merge queue? If not, this opens an issue
 # here (or comments on the open one) and fails; when all is well, it closes the issue.
 # Code: selfcheck.py.
