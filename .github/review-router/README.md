@@ -38,7 +38,8 @@ What the bots find does not change the status: the open threads are `review-thre
   router, a person with a role in the organization, or another tool. So does a bot's own
   running check. Just before a request it reads the pull request again.
 - **New commits.** The bot that reviewed the pull request last is asked first. A push while
-  a bot is reviewing waits for that review, then the new head gets its own request.
+  a bot is reviewing waits for that review, then the new head gets its own request. The
+  request is for the new commits only, unless what the bot read is gone (a force-push).
 - **Merges from the base branch** need no new review only if each merged parent is in the
   base branch and the pull request's own change holds no line it did not hold before. A
   conflict resolved by hand with new code gets a review.

@@ -123,7 +123,7 @@ def own_comment(pr: PullRequest, account: str, out: Callable[[str], None]) -> Ow
             if not isinstance(claim, dict) or claim.get("bot") not in BOTS or not isinstance(claim.get("id"), int):
                 continue
             request = real.get(claim["id"])
-            if request and BOTS[claim["bot"]].trigger.search(request.body) and SHA.fullmatch(str(claim.get("head"))):
+            if request and BOTS[claim["bot"]].asked_in(request.body) and SHA.fullmatch(str(claim.get("head"))):
                 own.asked.append({"bot": claim["bot"], "id": claim["id"], "head": claim["head"]})
             else:
                 out(f"{pr.where}: the router's comment claims a request to {claim['bot']} that is not there; ignored")
@@ -316,7 +316,7 @@ def _overtaken(api: Api, owner: str, op: dict[str, Any]) -> str:
         return "it changed since"
     for c in pr["comments"]["nodes"]:
         if (c.get("databaseId") or 0) > op["ask"]["after"] and (c.get("author") or {}).get("__typename") != "Bot":
-            if any(b.trigger.search(c.get("body") or "") for b in BOTS.values()):
+            if any(b.asked_in(c.get("body") or "") for b in BOTS.values()):
                 return "somebody else just asked for a review"
     return ""
 

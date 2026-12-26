@@ -34,6 +34,7 @@ SILENT = timedelta(minutes=10)
 # whole organization. The rest is left for people.
 CODERABBIT_MESSAGES = 20
 HOUR = timedelta(hours=1)
+FENCED = re.compile(r"^```.*?^```", re.S | re.M)  # a request in a code block is a quotation
 
 
 @dataclass(frozen=True)
@@ -47,12 +48,17 @@ class Bot:
     slowest: timedelta  # a review still running after this long is given up
     tries: int  # requests per head commit
 
+    def asked_in(self, body: str) -> bool:
+        return self.trigger.search(FENCED.sub("", body)) is not None
+
 
 BOTS = {b.key: b for b in (
     # Slowest of 155 finished reviews: 863 seconds. Its limit is hourly, so several tries.
     Bot("coderabbit", "CodeRabbit", CODERABBIT, "@coderabbitai review", "@coderabbitai review",
-        re.compile(r"^\s*@coderabbitai\s+(?:full\s+review|review|resume)\b(?!s)", re.I | re.M), timedelta(minutes=30), 8),
-    # Slowest of 184: 540 seconds. A bare mention is a full review too.
+        # Alone on its line, or CodeRabbit does not take it as a command.
+        re.compile(r"^\s*@coderabbitai\s+(?:full\s+)?review\s*(?:--[^\n]*)?$", re.I | re.M), timedelta(minutes=30), 8),
+    # Slowest of 184: 540 seconds. A bare mention is a full review too. Asked for new
+    # commits only, it reviews nothing when the commit it read last is gone.
     Bot("cubic", "cubic", CUBIC, "@cubic-dev-ai review this PR", "@cubic-dev-ai incremental review",
         re.compile(r"^\s*@cubic(?:-dev-ai)?(?:\s*$|\b[^\n]*\b(?:review|rerun|ultrareview)\b)", re.I | re.M), timedelta(minutes=20), 3),
     # Slowest of 23: 146 seconds. It always reads the whole pull request.
@@ -209,7 +215,7 @@ READERS = {"coderabbit": _coderabbit, "cubic": _cubic, "codex": _codex}
 def read(bot: Bot, pr: PullRequest, account: str, now: datetime) -> View:
     v = View(bot)
     answers: list[Answer] = []
-    v.asked = [c for c in pr.comments if may_ask(c, account) and bot.trigger.search(c.body)]
+    v.asked = [c for c in pr.comments if may_ask(c, account) and bot.asked_in(c.body)]
     v.tries = sum(c.created >= pr.pushed for c in v.asked)
     runs = pr.runs.get(bot.login, [])
     for r in runs:

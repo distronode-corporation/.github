@@ -230,7 +230,8 @@ def decide(pr: PullRequest, views: dict[str, View], facts: Facts) -> Decision:
         elif bot.key == "coderabbit" and facts.coderabbit_busy_with:
             return Decision("pending", f"Next in line for CodeRabbit, after {facts.coderabbit_busy_with}", log=log + no, faults=faults)
         else:
-            body = bot.more if v.known else bot.full
+            # New commits only, if what it read is still here and that was not tried yet.
+            body = bot.more if v.read and not v.tries else bot.full
             return Decision("pending", f"Asked {bot.name} at {clock(now, now)}", ask=Ask(bot, body), log=log + no, faults=faults)
     if later:
         at, bot = min(later, key=lambda x: x[0])

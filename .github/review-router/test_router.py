@@ -350,11 +350,12 @@ class Waiting(Case):
 
     def test_a_request_by_hand_is_waited_for(self) -> None:
         self.check(Scenario().says(ME, "@codex review for races", 4), "pending", "Asked Codex at 11:56 UTC")
-        self.check(Scenario().says("a-maintainer", "Please:\n@coderabbitai full review", 4), "pending", "Asked CodeRabbit")
+        self.check(Scenario().says("a-maintainer", "Please:\r\n@coderabbitai full review\r\nThanks", 4), "pending", "Asked CodeRabbit")
         self.check(Scenario().says(ME, "@cubic-dev-ai", 4), "pending", "Asked cubic")
 
     def test_words_that_are_no_request(self) -> None:
         for text in ("@coderabbitai On the review note: agreed", "> @coderabbitai review", "@coderabbitai reviews remaining?",
+                     "@coderabbitai review please", "```\n@coderabbitai review\n```", "@coderabbitai resume",
                      "@codex security review", "@cubic-dev-ai why is this wrong?", "see @codex review"):
             self.assertIsNotNone(Scenario().says(ME, text, 4).decide().ask, text)
 
@@ -468,8 +469,11 @@ class Falling(Case):
         self.check(s.asks("cubic", 20).run(CUBIC, CUBIC_LIMITED, 19, 19), "pending", "Asked CodeRabbit", "@coderabbitai review")
         s = Scenario().run(CUBIC, CUBIC_DONE, 300, 290, OLDER).codex(OLD, 200)
         self.check(s, "pending", "Asked Codex", "@codex review")
-        s = Scenario(reviewers=[(CUBIC, ago(400))])  # its commits are gone after a force-push
-        self.check(s, "pending", "Asked cubic", "@cubic-dev-ai incremental review")
+        s = Scenario(reviewers=[(CUBIC, ago(400))])  # what it read is gone after a force-push
+        self.check(s, "pending", "Asked cubic", "@cubic-dev-ai review this PR")
+        s = Scenario(pushed=95).run(CUBIC, CUBIC_DONE, 300, 290, OLD).asks("cubic", 90).says(CUBIC, "I cannot find the last review.", 89)
+        s.facts["order"] = ["cubic"]  # new commits only came to nothing: next time all of it
+        self.check(s, "pending", "Asked cubic", "@cubic-dev-ai review this PR")
 
     def test_one_coderabbit_request_per_author_and_repository(self) -> None:
         s = Scenario()
@@ -808,7 +812,7 @@ class Whole(unittest.TestCase):
         # Its own comment must never be a request itself.
         for bot in BOTS.values():
             self.assertNotIn("@", comment[2]["body"])
-            self.assertIsNone(bot.trigger.search(comment[2]["body"]))
+            self.assertFalse(bot.asked_in(comment[2]["body"]))
 
     def test_the_next_pass_waits_and_writes_nothing_twice(self) -> None:
         self.act(self.go())
