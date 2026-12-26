@@ -70,6 +70,7 @@ What the bots find does not change the status: the open threads are `review-thre
   difference or conflict, a merge of more than two parents, and one that git gives no
   clear answer about get a review. cubic does not read a merge commit, so that review is
   another bot's.
+- **A pull request that cannot be read** in its turn gets `pending`, whatever it had.
 - **Two pull requests with the same head** share one status, since a status belongs to a
   commit: `success` when both pass, or else what the other one waits for. A success names
   the pull requests and base branches it is for, at the end of its link.
@@ -149,8 +150,8 @@ No verdict is ever taken from the marker.
 - No sign of a bot within 10 minutes of a request counts as no answer (the slowest first
   sign was 26 seconds). It is then left alone for 2 hours everywhere, unless it is seen.
 - A limit one pull request ran into holds for all that share it, merged ones included.
-- CodeRabbit takes 25 messages an hour from one account; the router stops at 20, those of
-  the same run included.
+- CodeRabbit takes 25 messages an hour from one account; the router stops at 20. It
+  counts those on the pull requests it reads, and those of the same run.
 - At most 6 requests per run, in the live repositories.
 - Up to 60 pull requests over all repositories, every one is read in every run. When there
   are more, a run reads those in a merge queue, up to 20 in turn, and then the ones that

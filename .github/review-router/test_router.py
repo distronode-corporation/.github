@@ -551,6 +551,18 @@ class Waiting(Case):
         self.check(Scenario().codex(OLD, 5, "running"), "pending", "Codex is reviewing")
         self.check(Scenario().says(CODERABBIT, CR_IN_PROGRESS, 90, edited=2), "pending", "CodeRabbit is reviewing")
 
+    def test_a_queued_check_counts_from_the_request(self) -> None:
+        def queued(asked: float, commit: str = HEAD) -> Scenario:
+            s = Scenario(pushed=120).asks("cubic", asked)
+            s.pr.runs[CUBIC].append(Run(commit, "QUEUED", "", "", "", "", None, None, id=5))
+            return s
+        self.check(queued(30), "pending", "cubic is reviewing (since 11:30 UTC)")
+        self.assertIsNotNone(queued(46).decide().ask)  # given up like any other
+        self.assertIsNotNone(queued(30, OLD).decide().ask)  # left over on an earlier commit
+        s = Scenario(pushed=20)
+        s.pr.runs[CUBIC].append(Run(HEAD, "QUEUED", "", "", "", "", None, None, id=5))
+        self.check(s, "pending", "cubic is reviewing (since 11:40 UTC)")  # nobody asked: from the push
+
     def test_a_check_that_never_ended(self) -> None:
         self.assertIsNotNone(Scenario().run(CUBIC, CUBIC_DONE, 46).run(CODERABBIT, CR_DONE, 46).decide().ask)
 
@@ -1330,12 +1342,19 @@ class Whole(unittest.TestCase):
         self.status, ops, self.summary = router.plan(self.api, config, list(names), self.git, self.run_number, self.lines.append, lambda: NOW)
         self.settings = {"OWNER": "org", "REVIEW_ROUTER_LIVE": live, "REVIEW_ROUTER_ACCOUNT": ME, "HAS_TOKEN": token, **env}
         self.names = list(names)
+        self.no_fault_inside()
         return json.loads(json.dumps(ops))
+
+    def no_fault_inside(self) -> None:
+        """A fault in the router gives `pending` too, which a test must not take for its verdict."""
+        self.assertEqual([x for x in self.lines if "could not be decided (" in x and "(ApiError" not in x], [])
 
     def act(self, ops: list[dict[str, Any]]) -> int:
         merges = [["app", commit, files] for commit, files in self.git.answers.items() if files is not None]
-        return router.act(self.api, self.reads, {"env": self.settings, "repos": self.names, "ops": ops, "merges": merges},
-                          "https://example.test/run", self.lines.append, lambda: NOW)
+        failed = router.act(self.api, self.reads, {"env": self.settings, "repos": self.names, "ops": ops, "merges": merges},
+                            "https://example.test/run", self.lines.append, lambda: NOW)
+        self.no_fault_inside()
+        return failed
 
     def test_log_only_by_default_and_without_a_token(self) -> None:
         for kw in ({"live": ""}, {"token": ""}, {"DRY_RUN": "true"}, {"live": "all", "token": "false"}):
@@ -1495,7 +1514,7 @@ class Whole(unittest.TestCase):
             with mock.patch.object(self.api, "graphql", side_effect=ApiError("HTTP 502")) if fail == "everything" else contextlib.nullcontext():
                 self.assertEqual(self.act(ops), 1, fail)
             self.assertEqual([(path.split("/")[-1], body["state"], body["description"]) for _, path, body in self.api.writes],
-                             [(self.head, "pending", "Could not be read again: the next run decides")], fail)
+                             [(self.head, "pending", "Could not be read: the next run decides")], fail)
         self.api.fail = "app7"
         self.queued(7)
         self.api.add("app", 7, queue=[self.entry(1, 7, "1" * 40, f"{7:040x}")])
@@ -1589,7 +1608,7 @@ class Whole(unittest.TestCase):
         self.api.writes.clear()
         self.api.fail = "app254"  # the one that is left cannot be read
         self.assertEqual(self.act(ops), 1)
-        self.assertEqual([body["description"] for _, _, body in self.api.writes], ["Could not be read again: the next run decides"])
+        self.assertEqual([body["description"] for _, _, body in self.api.writes], ["Could not be read: the next run decides"])
 
     def test_an_unbuilt_predecessor_holds_the_group(self) -> None:
         self.queued(8, more=(7,))
@@ -1675,7 +1694,8 @@ class Whole(unittest.TestCase):
         for fail in ("app", "app253"):
             self.api.fail, self.lines[:] = fail, []
             ops = self.go("app", "two", live="all")
-            self.assertEqual((self.status, [o["repo"] for o in ops]), (1, ["two"]))
+            self.assertEqual((self.status, [o["status"][1] for o in ops if o["repo"] == "app"]), (1, [router.UNREAD] if fail == "app253" else []))
+            self.assertEqual(len([o for o in ops if o["repo"] == "two"]), 1)
             self.assertTrue(any(x.startswith("::error::app") for x in self.lines))
 
     def another(self, number: int) -> dict[str, Any]:
@@ -2169,8 +2189,33 @@ class Whole(unittest.TestCase):
         self.api.pages = {"commits": {"nodes": [{"commit": page}]}}
         self.assertIn("late not finished", self.go()[0]["status"][1])
         page["oid"] = OLD
-        self.assertEqual((self.go(), self.status), ([], 1))
+        self.assertEqual(([o["status"] for o in self.go()], self.status), ([["pending", router.UNREAD]], 1))
         self.assertTrue(any("the head moved" in x for x in self.lines))
+
+    def test_one_that_cannot_be_read_does_not_keep_its_success(self) -> None:
+        self.two_on_one_head()
+        self.api.pulls[("app", 7)] = self.another(7)
+        self.api.add("app", 253, 254, 7)
+        self.api.fail = "app7"
+        mine = [o for o in self.go() if o["number"] == 7]
+        self.assertEqual([(o["head"], o["status"], o["ask"], o["comment"]) for o in mine], [(f"{7:040x}", ["pending", router.UNREAD], None, None)])
+        self.act(mine)
+        self.assertEqual(self.states(), [(f"{7:040x}"[:7], "pending")])
+        self.assertEqual(self.go(live=""), [])
+        self.api.fail = "app254"  # the other one with its head speaks for it
+        self.assertEqual([o["number"] for o in self.go() if o["status"] and o["status"][1] == router.UNREAD], [])
+        # One whose turn it is not was not tried, so it keeps what it has.
+        self.api.fail = ""
+        with mock.patch.object(router, "choose", side_effect=lambda snap, run: snap.repos[0].wanted.append(253)):
+            self.assertEqual({o["number"] for o in self.go()}, {253})
+
+    def test_a_base_branch_with_a_sign_in_its_name(self) -> None:
+        paths: list[str] = []
+        p = router.Pass(self.api, router.Config.from_env({"OWNER": "org"}, ["app"]), snapshot.Snapshot(), NOW, FakeGit(), self.lines.append)
+        with mock.patch.object(self.api, "get", side_effect=lambda path: paths.append(path) or {}):
+            p._compare("app", "release/x#y", HEAD, 1)
+            p._compare("app", "release/9.2", HEAD, 1)
+        self.assertEqual(paths, [f"/repos/org/app/compare/release/{b}...{HEAD}?per_page=1" for b in ("x%23y", "9.2")])
 
     def test_limits_known_from_elsewhere(self) -> None:
         # cubic said its day on a pull request that is closed by now; CodeRabbit is out for this author here.

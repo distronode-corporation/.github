@@ -252,7 +252,8 @@ def read(bot: Bot, pr: PullRequest, account: str, now: datetime) -> View:
     v.tries = sum(c.created >= pr.pushed for c in v.asked)
     runs = pr.runs.get(bot.login, [])
     for r in runs:
-        since = r.started or pr.pushed
+        # One that is queued names no time yet: it came with the last request, or with the push.
+        since = r.started or max([pr.pushed, *(c.created for c in v.asked if r.commit == pr.head)])
         if r.status != "COMPLETED" and now - since < bot.slowest:
             v.busy_since = max(since, v.busy_since or since)
     READERS[bot.key](v, pr, answers, now)

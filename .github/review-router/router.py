@@ -35,6 +35,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.parse import quote
 
 # `python3 -I` leaves the script's own directory out of the path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -51,6 +52,7 @@ from snapshot import (CODERABBIT, COMMENT_FIELDS, CONTEXT, CUBIC, EDITORS, ORIGI
 MAX_ASKS = 6
 # Each takes a second or two. The job has 5 minutes.
 SECOND_LOOKS = timedelta(minutes=2)
+UNREAD = "Could not be read: the next run decides"
 # The write token's end: an error, so the run is red, while there is still a week to renew it.
 EXPIRY_WARNING, EXPIRY_ERROR = timedelta(days=14), timedelta(days=7)
 # What the plan hands to `act` of its environment, for the same decisions again.
@@ -193,7 +195,7 @@ class Pass:
         self.compared: dict[str, dict[str, Any]] = {}
 
     def _compare(self, repo: str, base: str, sha: str, size: int) -> dict[str, Any]:
-        path = f"/repos/{self.config.owner}/{repo}/compare/{base}...{sha}?per_page={size}"
+        path = f"/repos/{self.config.owner}/{repo}/compare/{quote(base)}...{sha}?per_page={size}"
         if path not in self.compared:
             self.compares += 1
             self.compared[path] = self.api.get(path) or {}
@@ -349,6 +351,12 @@ class Pass:
             names = stamp((x.number, x.base) for x, _, _ in same) if state == "success" else ""
             if op and (pr.status != (state, why) or (names and pr.status_for != names)):
                 op["status"], op["for"] = [state, why], names
+        for head, number in unread.items():
+            if number in repo.wanted and all(pr.head != head for pr, _, _ in mine):
+                self.out(f"    {repo.name}#{number} {head[:7]}: pending: {UNREAD}")
+                if self.config.is_live(repo.name):  # an earlier success may no longer hold
+                    self.plan.append({"kind": "pull", "repo": repo.name, "number": number, "head": head,
+                                      "status": ["pending", UNREAD], "ask": None, "comment": None})
 
     def _queue(self, repo: Repo) -> None:
         """A merge group is a new commit that no bot reads. It passes when every pull request
@@ -509,7 +517,7 @@ def _again(read: Api, config: Config, op: dict[str, Any], git: Merges, out: Call
     request, the others with the same head, and for a merge group the queue up to it. It is
     the same code as the plan's, and asks no bot. What cannot be read again is pending."""
     repo, number, head, group = op["repo"], op["number"], op["head"], op["kind"] == "group"
-    unsure = [{**op, "status": ["pending", "Could not be read again: the next run decides"], "comment": None}]
+    unsure = [{**op, "status": ["pending", UNREAD], "comment": None}]
 
     def pick(snap: Snapshot) -> None:
         for r in snap.repos:
@@ -536,7 +544,7 @@ def _again(read: Api, config: Config, op: dict[str, Any], git: Merges, out: Call
         out(f"::error::{plain(error)}")
     ops = [x if group or x["number"] == number else {**x, "comment": None} for x in p.plan if x["head"] == head]
     found = next((r for r in snap.repos if r.name == repo), None)
-    if found is None or (not group and not ops and any((repo, n) not in p.decided for n in found.wanted)):
+    if found is None:
         ops = unsure
     if not any(x["status"] and x["status"][0] == "success" for x in ops):
         out(f"{repo}#{number} {head[:7]}: no success written: the second look did not find one to write")
