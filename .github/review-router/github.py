@@ -20,12 +20,14 @@ class Api(Protocol):
     def get(self, path: str) -> Any: ...
     def post(self, path: str, body: dict[str, Any]) -> Any: ...
     def patch(self, path: str, body: dict[str, Any]) -> Any: ...
+    def expires(self, path: str) -> str: ...
 
 
 class Http:
     def __init__(self, token: str, base: str = API) -> None:
         self.token = token
         self.base = base
+        self.ends = ""  # when the token ends, as the last answer said
 
     def _request(self, method: str, path: str, body: dict[str, Any] | None) -> Any:
         data = json.dumps(body).encode() if body is not None else None
@@ -37,6 +39,7 @@ class Http:
         req.add_header("User-Agent", "review-router")
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
+                self.ends = resp.headers.get("github-authentication-token-expiration") or ""
                 return json.loads(resp.read() or b"null")
         except urllib.error.HTTPError as e:
             raise ApiError(f"{method} {path.split('?')[0]}: HTTP {e.code}") from None
@@ -62,3 +65,8 @@ class Http:
 
     def patch(self, path: str, body: dict[str, Any]) -> Any:
         return self._request("PATCH", path, body)
+
+    def expires(self, path: str) -> str:
+        """When the token ends, in GitHub's words; "" for one that does not say."""
+        self.get(path)
+        return self.ends

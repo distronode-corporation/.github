@@ -19,12 +19,16 @@ from typing import Callable
 
 from bots import BOTS, Answer, Bot, View
 from ignored import Rules
-from snapshot import CONTEXT, PullRequest
+from snapshot import CONTEXT, Commit, Origin, PullRequest, plain
 
 OVERRIDE = "bot-review-override"
 CUBIC_MAX_LINES = 3000
+# The two files a version bump of the organization's text check changes, one line of one.
+BUMPED = (".github/workflows/public-hygiene.yml", ".github/workflows/public-text.yml")
 # After an answer that names no time, a bot is asked again for the same commit after this.
 AGAIN = timedelta(hours=1)
+# Merges looked through on one pull request; each costs up to three requests to GitHub.
+MAX_MERGES = 5
 # Checks that never hold a review back: this router's own, the bots' own, and the one that
 # is red while a bot's finding is open.
 NOT_CI = {CONTEXT, "review-threads", "CodeRabbit", "cubic \u00b7 AI code reviewer"}
@@ -43,6 +47,12 @@ class Decision:
     ask: Ask | None = None
     log: list[str] = field(default_factory=list)  # for the run's log only
     faults: list[str] = field(default_factory=list)  # reported as errors in the log
+    said: str = ""  # for the comment, where `why` names something the author named
+
+    def __post_init__(self) -> None:
+        """The one place where outside text becomes the router's own words."""
+        self.why, self.said = plain(self.why, 140), plain(self.said or self.why, 140)
+        self.log, self.faults = [plain(x) for x in self.log], [plain(x) for x in self.faults]
 
 
 @dataclass
@@ -59,10 +69,18 @@ class Facts:
     # When each bot can review again, and why not before. CodeRabbit's is for this author
     # and repository; the others hold everywhere.
     free_at: dict[str, tuple[datetime, str]] = field(default_factory=dict)
+    # How long a bot that is out of reviews is waited for, rather than asking a later one.
+    patience: timedelta = timedelta(0)
     # Another pull request of this author and repository that CodeRabbit is busy with.
     coderabbit_busy_with: str = ""
     in_base: Callable[[str], bool] = lambda sha: False
     same_change: Callable[[str, str], bool] = lambda old, new: False
+    # A pull request with more changed lines than this is Codex's alone; 0: no such rule.
+    large: int = 0
+    # Whether the one changed line only moves the pin of a workflow of ours forward.
+    only_a_bump: Callable[[], bool] = lambda: False
+    # Where the commits of this (release) pull request came from; empty when unknown.
+    origins: Callable[[], list[Origin]] = lambda: []
 
 
 def clock(t: datetime, now: datetime) -> str:
@@ -72,6 +90,22 @@ def clock(t: datetime, now: datetime) -> str:
 
 def _soon(t: datetime, now: datetime) -> str:
     return f"{t.day} {t:%B %Y}" if t - now > timedelta(days=2) else clock(t, now)
+
+
+def _merged_into(commit: Commit, inside: set[str], facts: Facts) -> str:
+    """The pull request's own parent of a merge commit whose other parents are all in the
+    base branch; "" for any other commit."""
+    own = [p for p in commit.parents if p in inside]
+    if len(commit.parents) < 2 or len(own) != 1 or not all(facts.in_base(p) for p in commit.parents if p != own[0]):
+        return ""
+    return own[0]
+
+
+def _merges_add_nothing(merges: list[Commit], inside: set[str], facts: Facts) -> bool:
+    """Whether each of these only brings in the base branch. A merge can carry anything:
+    resolved conflicts, or code that is in neither parent."""
+    return len(merges) <= MAX_MERGES and all(
+        (own := _merged_into(c, inside, facts)) != "" and facts.same_change(own, c.oid) for c in merges)
 
 
 def reader_of(pr: PullRequest, views: dict[str, View], facts: Facts) -> tuple[View, str] | None:
@@ -84,25 +118,33 @@ def reader_of(pr: PullRequest, views: dict[str, View], facts: Facts) -> tuple[Vi
         for v in views.values():
             if oid in v.read:
                 return (v, oid) if oid == pr.head or facts.same_change(oid, pr.head) else None
-        commit = commits.get(oid)
-        if commit is None or len(commit.parents) < 2:
+        oid = _merged_into(commits[oid], set(commits), facts) if oid in commits else ""
+        if not oid:
             return None
-        own = [p for p in commit.parents if p in commits]
-        if len(own) != 1 or not all(facts.in_base(p) for p in commit.parents if p != own[0]):
-            return None
-        oid = own[0]
     return None
+
+
+def _reviewed_before(pr: PullRequest, facts: Facts) -> bool:
+    """Whether every commit of a release is the merge of another pull request that passed
+    on its own head. The branch's name proves nothing: anyone who can push can make a
+    `release/` branch, and commits have been pushed straight to real ones."""
+    origins = facts.origins()
+    rest = [o.commit for o in origins if not any(n != pr.number for n in o.reviewed_in)]
+    return bool(origins) and _merges_add_nothing(rest, {o.commit.oid for o in origins}, facts)
 
 
 def exempt(pr: PullRequest, facts: Facts) -> str:
     if pr.author == "dependabot" and pr.author_bot:
         own = [c for c in pr.commits if len(c.parents) < 2]
-        if pr.all_commits and own and all(c.author == "dependabot" for c in own):
+        if (pr.all_commits and own and all(c.author == "dependabot" and c.signed for c in own)
+                and _merges_add_nothing([c for c in pr.commits if len(c.parents) > 1], {c.oid for c in pr.commits}, facts)):
             return "Dependabot pull requests need no bot review"
-    if pr.base == pr.default_branch and pr.head_ref.startswith("release/") and not pr.cross:
-        return "a release: each change was reviewed on its own pull request"
+    if pr.base == pr.default_branch and pr.head_ref.startswith("release/") and not pr.cross and _reviewed_before(pr, facts):
+        return "a release: each commit passed bot-review on its own pull request"
     if pr.files and all(facts.coderabbit_ignores.skips(p) and facts.cubic_ignores.skips(p) for p, _ in pr.files):
         return "only files the review bots are set to ignore"
+    if len(pr.files) == 1 and pr.files[0][0] in BUMPED and pr.files[0][1] == 2 and pr.trusted and facts.only_a_bump():
+        return "only a new version of our own text check"
     return ""
 
 
@@ -136,11 +178,18 @@ def ci(pr: PullRequest, facts: Facts) -> str:
                 states.setdefault(n, []).append(s)
     failed = sorted(n for n, s in states.items() if "failed" in s)
     running = sorted(n for n, s in states.items() if n not in failed and (not s or "running" in s))
-    if failed:
-        return f"Waits for CI: {failed[0]} did not pass" + (f", and {len(failed) - 1} more" if len(failed) > 1 else "")
+    if failed:  # the end of the sentence must outlast a long name
+        return f"Waits for CI: {plain(failed[0], 60)} did not pass" + (f", and {len(failed) - 1} more" if len(failed) > 1 else "")
     if running:
-        return f"Waits for CI: {running[0]}" + (f" and {len(running) - 1} more" if len(running) > 1 else "") + " not finished"
+        return f"Waits for CI: {plain(running[0], 60)}" + (f" and {len(running) - 1} more" if len(running) > 1 else "") + " not finished"
     return ""
+
+
+def size(pr: PullRequest, facts: Facts) -> int:
+    """Changed lines without lock files and generated ones, which is what CodeRabbit's list
+    of ignored files is (cubic's leaves tests out too). Everything, when the files are not
+    known: rather too high than too low."""
+    return sum(n for p, n in pr.files if not facts.coderabbit_ignores.skips(p)) if pr.files else pr.lines
 
 
 def _cannot(bot: Bot, pr: PullRequest, facts: Facts) -> str:
@@ -148,7 +197,7 @@ def _cannot(bot: Bot, pr: PullRequest, facts: Facts) -> str:
     if bot.key == "coderabbit" and pr.files and all(facts.coderabbit_ignores.skips(p) for p, _ in pr.files):
         return "ignores every changed file"
     if bot.key == "cubic":
-        lines = sum(n for p, n in pr.files if not facts.cubic_ignores.skips(p))
+        lines = sum(n for p, n in pr.files if not facts.cubic_ignores.skips(p)) if pr.files else pr.lines
         if pr.files and all(facts.cubic_ignores.skips(p) for p, _ in pr.files):
             return "ignores every changed file"
         if lines > CUBIC_MAX_LINES:
@@ -202,18 +251,26 @@ def decide(pr: PullRequest, views: dict[str, View], facts: Facts) -> Decision:
     if pr.in_queue:
         return Decision("pending", "In the merge queue without a bot review of its latest commit", log=log, faults=faults)
     if why := ci(pr, facts):
-        return Decision("pending", why, log=log, faults=faults)
+        return Decision("pending", why, log=log, faults=faults, said="Waits for the CI checks")
     settled = max(pr.pushed, pr.ready) + facts.quiet
     if now < settled:
         return Decision("pending", f"Waits until {clock(settled, now)} for more pushes", log=log, faults=faults)
 
     order = [BOTS[k] for k in facts.order]
-    known = [b for b in order if views[b.key].known]
-    if known:  # the one that reviewed it last goes first: it asks for new commits only
+    known = [b for b in order if b.incremental and views[b.key].known]
+    if known:  # the one that reviewed it last goes first, since it now reads the new commits only
         last = max(known, key=lambda b: _last_review(pr, views[b.key]))
         order = [last] + [b for b in order if b is not last]
-    if not pr.trusted:
+    large = bool(facts.large) and size(pr, facts) > facts.large
+    if not pr.trusted:  # also a large one: a stranger's code does not spend the paid allowance
         order = [b for b in order if b.key == "coderabbit"]
+        large = False
+    elif large and "codex" not in facts.order:
+        log.append(f"over {facts.large:,} changed lines, which is Codex's, but Codex is not in use: the usual order")
+        large = False
+    elif large:
+        order = [BOTS["codex"]]
+        log.append(f"over {facts.large:,} changed lines: Codex only")
     no: list[str] = []
     later: list[tuple[datetime, Bot]] = []
     for bot in order:
@@ -225,6 +282,8 @@ def decide(pr: PullRequest, views: dict[str, View], facts: Facts) -> Decision:
         if at is None:
             no.append(f"{bot.name} {why} ({v.tries} tries)")
         elif at > now:
+            if at - now <= facts.patience:
+                return Decision("pending", f"Waits for {bot.name}, free again after {_soon(at, now)}", log=log + no, faults=faults)
             no.append(f"{bot.name} {why}")
             later.append((at, bot))
         elif bot.key == "coderabbit" and facts.coderabbit_busy_with:
@@ -233,6 +292,9 @@ def decide(pr: PullRequest, views: dict[str, View], facts: Facts) -> Decision:
             # New commits only, if what it read is still here and that was not tried yet.
             body = bot.more if v.read and not v.tries else bot.full
             return Decision("pending", f"Asked {bot.name} at {clock(now, now)}", ask=Ask(bot, body), log=log + no, faults=faults)
+    if large:  # pending also when its tries are used up: no other bot is coming
+        when = f", next try after {_soon(later[0][0], now)}" if later else ""
+        return Decision("pending", f"Over {facts.large:,} lines, so Codex only (or the label {OVERRIDE}). {no[0]}{when}", log=log + no, faults=faults)
     if later:
         at, bot = min(later, key=lambda x: x[0])
         return Decision("pending", f"No review bot is free. {bot.name} is asked again after {_soon(at, now)}", log=log + no, faults=faults)

@@ -67,7 +67,7 @@ fragment R on Repository {
 
 COMMENT_FIELDS = """pageInfo { hasNextPage endCursor }
     nodes { databaseId author { __typename login } authorAssociation editor { login } createdAt lastEditedAt body }"""
-FILE_FIELDS = "pageInfo { hasNextPage endCursor } nodes { path additions deletions }"
+FILE_FIELDS = "totalCount pageInfo { hasNextPage endCursor } nodes { path additions deletions }"
 CHECK_FIELDS = """pageInfo { hasNextPage endCursor }
     nodes { __typename
       ... on CheckRun { name status conclusion startedAt checkSuite { app { databaseId } } }
@@ -92,7 +92,7 @@ fragment P on PullRequest {
   reviews(last: 50) { nodes { author { __typename login } submittedAt } }
   files(first: 100) { FILES }
   commits(last: 12) { totalCount nodes { commit {
-    oid committedDate author { user { login } } parents(first: 5) { nodes { oid } }
+    oid author { user { login } } signature { isValid wasSignedByGitHub } parents(first: 5) { nodes { oid } }
     coderabbit: checkSuites(first: 1, filterBy: {appId: 347564}) { RUNS }
     cubic: checkSuites(first: 1, filterBy: {appId: 1082092}) { RUNS }
   } } }
@@ -105,6 +105,29 @@ fragment P on PullRequest {
 """.replace("COMMENTS", COMMENT_FIELDS).replace("FILES", FILE_FIELDS).replace("RUNS", RUN_FIELDS).replace("CHECKS", CHECK_FIELDS)
 
 COST = "rateLimit { cost remaining limit }"
+
+# Where each commit of a release pull request came from. Asked for those alone.
+ORIGINS = """
+query($owner: String!, $name: String!, $number: Int!) {
+  COST repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid
+    commits(first: 100) { totalCount nodes { commit { oid parents(first: 5) { nodes { oid } }
+      associatedPullRequests(first: 5) { nodes { number merged headRefOid mergeCommit { oid }
+        commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state } } } } } } }
+    } } }
+  } }
+}
+""".replace("COST", COST)
+
+# What outside text keeps when the router repeats it: a check, a branch and a login are
+# named by whoever opened the pull request, and the router speaks as a trusted account.
+UNSAFE = re.compile(r"[^\w .,:;()/#+=%'-]+")
+
+
+def plain(text: str, limit: int = 300) -> str:
+    """Text that cannot mention, format, link, or start a line: letters, digits and common
+    punctuation. Every word the router writes anywhere goes through here."""
+    text = " ".join(UNSAFE.sub(" ", text).split())
+    return text if len(text) <= limit else text[:limit - 3].rstrip() + "..."
 
 
 def when(text: str | None) -> datetime | None:
@@ -151,6 +174,16 @@ class Commit:
     oid: str
     parents: list[str]
     author: str
+    signed: bool = False  # by GitHub itself, as every commit of Dependabot's is: an author is only a claim
+
+
+@dataclass
+class Origin:
+    """A commit of a release pull request, and the pull requests whose merge made it that
+    had `bot-review` success on their own head."""
+
+    commit: Commit
+    reviewed_in: list[int]
 
 
 @dataclass
@@ -183,7 +216,7 @@ class PullRequest:
     author: str
     author_bot: bool
     association: str
-    lines: int
+    lines: int  # added and removed, in all files
     pushed: datetime  # when the code to review last changed: a push, or a new base branch
     ready: datetime
     retargeted: datetime | None = None  # by hand; GitHub's own, after a merge, does not count
@@ -191,7 +224,7 @@ class PullRequest:
     labelled: list[Label] = field(default_factory=list)
     comments: list[Comment] = field(default_factory=list)
     reviewers: list[tuple[str, datetime]] = field(default_factory=list)  # bots that posted a review
-    files: list[tuple[str, int]] = field(default_factory=list)
+    files: list[tuple[str, int]] = field(default_factory=list)  # every one, or none when they are too many to read
     commits: list[Commit] = field(default_factory=list)
     all_commits: bool = True  # whether `commits` holds every commit
     runs: dict[str, list[Run]] = field(default_factory=dict)  # by app login
@@ -325,10 +358,15 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
     pushed = max([pushed, *moved])
     readied = [t for e in events if e["__typename"] == "ReadyForReviewEvent" and (t := when(e.get("createdAt")))]
     author = node.get("author") or {}
+    files = [(f["path"], (f.get("additions") or 0) + (f.get("deletions") or 0)) for f in _nodes(node.get("files"))]
+    if ((node.get("files") or {}).get("totalCount") or 0) > len(files):
+        files = []
     commits, runs = [], {CODERABBIT: [], CUBIC: []}
     for c in (x["commit"] for x in _nodes(node.get("commits"))):
+        signature = c.get("signature") or {}
         commits.append(Commit(c["oid"], [p["oid"] for p in _nodes(c.get("parents"))],
-                              (((c.get("author") or {}).get("user") or {}).get("login") or "").removesuffix("[bot]")))
+                              (((c.get("author") or {}).get("user") or {}).get("login") or "").removesuffix("[bot]"),
+                              signature.get("isValid") is True and signature.get("wasSignedByGitHub") is True))
         runs[CODERABBIT] += parse_runs(c["oid"], c.get("coderabbit"))
         runs[CUBIC] += parse_runs(c["oid"], c.get("cubic"))
     status = (head_commit.get("status") or {}).get("context")
@@ -347,10 +385,27 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
         comments=parse_comments(_nodes(node.get("comments"))),
         reviewers=[(r["author"]["login"], t) for r in _nodes(node.get("reviews"))
                    if (r.get("author") or {}).get("__typename") == "Bot" and (t := when(r.get("submittedAt")))],
-        files=[(f["path"], (f.get("additions") or 0) + (f.get("deletions") or 0)) for f in _nodes(node.get("files"))],
+        files=files,
         commits=commits, all_commits=(node.get("commits") or {}).get("totalCount", len(commits)) <= len(commits),
         runs=runs, checks=parse_checks(_nodes(rollup.get("contexts"))),
         status=(status["state"].lower(), status.get("description") or "") if status else None)
+
+
+def parse_origins(node: dict[str, Any], head: str) -> list[Origin]:
+    """Empty when there are too many commits to read at once, or the head has moved."""
+    block = node["commits"]
+    if node["headRefOid"] != head or block["totalCount"] > len(block["nodes"]):
+        return []
+    out = []
+    for c in (x["commit"] for x in _nodes(block)):
+        reviewed = []
+        for p in _nodes(c.get("associatedPullRequests")):
+            states = [((x["commit"].get("status") or {}).get("context") or {}).get("state")
+                      for x in _nodes(p.get("commits")) if x["commit"]["oid"] == p["headRefOid"]]
+            if p.get("merged") and (p.get("mergeCommit") or {}).get("oid") == c["oid"] and states == ["SUCCESS"]:
+                reviewed.append(p["number"])
+        out.append(Origin(Commit(c["oid"], [p["oid"] for p in _nodes(c.get("parents"))], ""), reviewed))
+    return out
 
 
 def parse_repo(node: dict[str, Any], central_coderabbit: str, now: datetime) -> Repo:
@@ -379,6 +434,10 @@ def parse_repo(node: dict[str, Any], central_coderabbit: str, now: datetime) -> 
         repo.queue.append(QueueEntry(e.get("position") or 0, pr["number"], pr["headRefOid"], (states or [""])[0].lower(),
                                      commit["oid"], (mark["state"].lower(), mark.get("description") or "") if mark else None))
     return repo
+
+
+class TooMany(ApiError):
+    pass
 
 
 class Reader:
@@ -434,11 +493,14 @@ class Reader:
                                f'{name}(first: 100, after: "{_cursor(block)}") {{ {fields} }} }} }} }}')["node"][name]
             block["nodes"] += more["nodes"]
             block["pageInfo"] = more["pageInfo"]
-        raise ApiError(f"too many pages of {name}")
+        raise TooMany(f"too many pages of {name}")
 
     def _complete(self, node: dict[str, Any]) -> None:
         self._rest(node, "comments", COMMENT_FIELDS)
-        self._rest(node, "files", FILE_FIELDS)
+        try:
+            self._rest(node, "files", FILE_FIELDS)
+        except TooMany:
+            pass  # parse_pr counts them: a list that is cut short is not used
         for c in _nodes(node.get("head")):
             contexts = ((c["commit"].get("statusCheckRollup") or {}).get("contexts"))
             for _ in range(MAX_PAGES):

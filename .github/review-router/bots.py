@@ -47,6 +47,7 @@ class Bot:
     trigger: re.Pattern[str]  # a line of a comment that asks for a review
     slowest: timedelta  # a review still running after this long is given up
     tries: int  # requests per head commit
+    incremental: bool = True  # after its first review it reads only the new commits
 
     def asked_in(self, body: str) -> bool:
         return self.trigger.search(FENCED.sub("", body)) is not None
@@ -63,14 +64,15 @@ BOTS = {b.key: b for b in (
         re.compile(r"^\s*@cubic(?:-dev-ai)?(?:\s*$|\b[^\n]*\b(?:review|rerun|ultrareview)\b)", re.I | re.M), timedelta(minutes=20), 3),
     # Slowest of 23: 146 seconds. It always reads the whole pull request.
     Bot("codex", "Codex", CODEX, "@codex review", "@codex review",
-        re.compile(r"^\s*@codex\b(?!\s+security)[^\n]*\breview\b", re.I | re.M), timedelta(minutes=20), 3),
+        re.compile(r"^\s*@codex\b(?!\s+security)[^\n]*\breview\b", re.I | re.M), timedelta(minutes=20), 3, incremental=False),
 )}
 
 
 @dataclass
 class Answer:
     """How the bot answered: `refused` (with `until` when it said how long), `setup` (it is
-    not set up for this account or repository: a fault to report) or `silent`."""
+    not set up for this account or repository: a fault to report), `stopped` (it began, and
+    says it is no longer at it) or `silent`."""
 
     kind: str
     at: datetime
@@ -97,6 +99,8 @@ MINUTES = re.compile(r"next included review (?:will be )?available in (?:(\d+) h
 CHAT_LIMIT = re.compile(r"Rate Limit Exceeded.*?after \*\*(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC", re.S)
 SOME_LEFT = re.compile(r"; [1-9]\d* remain after this review")
 RESUMES = re.compile(r"resume on (\d{1,2}) ([A-Z][a-z]+) (\d{4})")
+# `running` is the one seen; the rest are its usual names. Any other state is an end.
+CODEX_RUNNING = ("running", "in_progress", "queued", "pending")
 STATE = re.compile(r"<!-- codex-review-state:v1 (\{[^\n]*?\}) -->")
 # Codex's refusals have not been seen here. A comment that matches neither is no answer, so
 # the request times out and the next bot is asked: the same result, some minutes later.
@@ -200,8 +204,11 @@ def _codex(v: View, pr: PullRequest, answers: list[Answer], now: datetime) -> No
             continue
         if status == "completed" and isinstance(commit, str):
             v.read[commit] = c.changed
-        elif status and now - c.changed < v.bot.slowest:
-            v.busy_since = c.changed
+        elif status in CODEX_RUNNING:
+            if now - c.changed < v.bot.slowest:
+                v.busy_since = c.changed
+        elif status:
+            answers.append(Answer("stopped", c.changed, "stopped before the end", commit=str(commit or "")))
 
 
 def _refuse(answers: list[Answer], r: Run, why: str, until: datetime | None = None, if_asked: bool = False) -> None:
@@ -311,6 +318,7 @@ def codex_free_at(prs: list[PullRequest], now: datetime) -> tuple[datetime, Answ
     v, answers = View(BOTS["codex"]), []  # type: tuple[View, list[Answer]]
     for pr in prs:
         _codex(v, pr, answers, now)
+    answers = [a for a in answers if a.kind != "stopped"]  # one review's end, not the account's
     if not answers:
         return None
     last = max(answers, key=lambda a: a.at)
