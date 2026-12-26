@@ -130,8 +130,10 @@ the last step gets it (a test pins that). It needs exactly this, on the reposito
 | Commit statuses: write | `bot-review` |
 | Metadata: read | Always included |
 
-A run costs about 26 points of GraphQL's 1,000 an hour and no REST calls, plus up to three
-per bot-read commit that a merge followed. The log's last line says what it cost.
+With 22 open pull requests a run cost 26 GraphQL points in 11 requests, about 312 points an
+hour, where the job's token has at least 1,000. It makes no REST calls, except about three
+for a pull request whose reviewed commit was followed by a merge. The log's last line says
+what a run cost.
 
 ## Files
 
