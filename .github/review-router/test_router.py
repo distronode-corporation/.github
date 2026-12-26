@@ -265,6 +265,10 @@ class Reviewed(Case):
         self.assertEqual(Scenario().says(CODEX, state, 10, bot=False).decide().state, "pending")  # a user of that name
         self.assertEqual(Scenario().says(CODEX, state, 10, edited=5, editor=ME).decide().state, "pending")  # edited since
         self.assertEqual(Scenario().says(CODEX, state, 10, edited=5, editor=CODEX).decide().state, "success")
+        self.assertEqual(Scenario().says(CODEX, "The description says:\n" + state, 10).decide().state, "pending")  # a quotation
+        quoted = {**CR_DONE, "summary": "Result: Skipped - " + CR_DONE["summary"]}
+        self.assertEqual(Scenario().run(CODERABBIT, quoted, 20, 10).decide().state, "pending")
+        self.assertEqual(bots.coderabbit_free_at([Scenario().run(CODERABBIT, quoted, 20, 10).pr], NOW), {})
         self.assertEqual(Scenario().says(CODEX, "<!-- codex-review-state:v1 {\"code_review\":[]} -->", 10).decide().state, "pending")
 
     def test_a_new_base_branch_by_hand_needs_a_new_review(self) -> None:
@@ -416,11 +420,16 @@ class RealGit(unittest.TestCase):
         self.git("rm", "-q", "old.py")
         self.main = self.commit("gone, and another picture", "pic.bin", "\0base\n")
         self.git("checkout", "-q", "topic")
+        self.git("checkout", "-q", "-b", "second")
+        # The same next to a file that the trees do say something about.
+        second = self.merge(old_py="\0topic\n", pic_bin="\0topic\n", more_py="x\n")
+        self.git("checkout", "-q", "topic")
         merged = self.merge(old_py="\0topic\n", pic_bin="\0topic\n")
         parents = self.git("show", "-s", "--format=%P", merged).split()
         made = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", "--name-only", *parents], cwd=self.work, capture_output=True, text=True)
         self.assertEqual((made.returncode, made.stdout.split()[0]), (1, self.git("rev-parse", f"{merged}^{{tree}}")))
         self.assertEqual(self.changed(merged), ["old.py", "pic.bin"])
+        self.assertEqual(self.looks.changed("app", second), ["more.py", "old.py", "pic.bin"])
 
     def test_a_conflict_without_a_name_is_no_clear_answer(self) -> None:
         merged, real = self.merge(), self.looks._git
@@ -813,6 +822,8 @@ class Exempt(Case):
 
     def test_only_files_both_bots_ignore(self) -> None:
         self.check(Scenario(files=[("Cargo.lock", 9), ("a/generated/b.c", 9)]), "success", "set to ignore")
+        # One of them had another name before, which GitHub does not list.
+        self.check(Scenario(files=[("Cargo.lock", 9), ("a/generated/b.c", 0)], renamed=True), "pending", "Asked Codex", "@codex review")
         self.assertEqual(Scenario(files=[]).decide().state, "pending")
         # One bot ignores them, another reads them: ask that one.
         self.check(Scenario(files=[("tests/a.py", 9)]), "pending", "Asked CodeRabbit", "@coderabbitai review")
@@ -1001,6 +1012,22 @@ class Parsing(unittest.TestCase):
         for events, hour in (([by_hand], 1), ([by_github], 2), ([by_github, by_hand], 2)):
             self.assertEqual(self.parse(timelineItems={"nodes": events}).base_since, datetime(2026, 12, 26, hour, tzinfo=timezone.utc))
         self.assertIsNone(self.parse(timelineItems={"nodes": [by_github]}).retargeted)  # the reviews it has still count
+        # Also when later events pushed it out of the list of all kinds.
+        self.assertEqual(self.parse(moves={"nodes": [by_hand]}).retargeted, datetime(2026, 12, 26, 1, tzinfo=timezone.utc))
+        self.assertIn("moves: timelineItems(last: 100, itemTypes: [BASE_REF_CHANGED_EVENT,", snapshot.PR_FRAGMENT)
+
+    def test_a_renamed_file(self) -> None:
+        self.assertIn("changeType", snapshot.FILE_FIELDS)
+        file = {"path": "dist/a.js", "additions": 0, "deletions": 0}
+        for kind, renamed in (("MODIFIED", False), ("DELETED", False), ("RENAMED", True), ("COPIED", True)):
+            pr = self.parse(files={"totalCount": 2, "nodes": [{**file, "changeType": kind}, {**file, "changeType": "ADDED"}]})
+            self.assertEqual((pr.renamed, len(pr.files)), (renamed, 2))
+
+    def test_check_runs_that_name_no_time(self) -> None:
+        def run(commit: str, status: str, started: datetime | None) -> Run:
+            return Run(commit, status, "", "", "", "", started, None)
+        runs = [run(HEAD, "QUEUED", None), run(OLD, "QUEUED", None), run(HEAD, "IN_PROGRESS", NOW), run(HEAD, "COMPLETED", None)]
+        self.assertEqual((bots.unstarted(runs, HEAD), bots.unstarted(runs[1:], HEAD)), (1, 0))
 
     def test_check_states(self) -> None:
         def run(status: str, conclusion: str | None) -> dict[str, Any]:
@@ -1381,6 +1408,14 @@ class Whole(unittest.TestCase):
         self.act(ops)
         self.assertEqual(self.states(), [(self.head[:7], "pending")])
         self.assertRegex(self.api.writes[0][2]["description"], "^#254, with the same commit: A second look was not sure")
+
+    def test_the_second_look_writes_no_comment_twice(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+        self.node["comments"]["nodes"] = [comment_node(6, ME, "<!-- review-router:v1 {} -->\nold", NOW)]
+        self.two_on_one_head()["comments"]["nodes"][0]["databaseId"] = 7
+        self.act(self.go())
+        self.assertEqual(sorted(path.split("/")[-1] for how, path, _ in self.api.writes if how == "PATCH"), ["6", "7"])
+        self.assertEqual(self.states(), [(self.head[:7], "success")])
 
     def test_the_successes_come_last(self) -> None:
         self.node["reviews"] = {"nodes": [self.override(OWNER)]}

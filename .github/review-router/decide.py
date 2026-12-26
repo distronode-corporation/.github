@@ -154,7 +154,7 @@ def exempt(pr: PullRequest, facts: Facts) -> str:
             return "Dependabot pull requests need no bot review"
     if pr.base == pr.default_branch and pr.head_ref.startswith("release/") and not pr.cross and _reviewed_before(pr, facts):
         return "a release: each commit passed bot-review on its own pull request"
-    if pr.files and all(facts.coderabbit_ignores.skips(p) and facts.cubic_ignores.skips(p) for p, _ in pr.files):
+    if pr.files and not pr.renamed and all(facts.coderabbit_ignores.skips(p) and facts.cubic_ignores.skips(p) for p, _ in pr.files):
         return "only files the review bots are set to ignore"
     if len(pr.files) == 1 and pr.files[0][0] in BUMPED and pr.files[0][1] == 2 and pr.trusted and facts.only_a_bump():
         return "only a new version of our own text check"

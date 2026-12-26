@@ -95,13 +95,15 @@ class View:
     signs: list[datetime] = field(default_factory=list)  # each time the bot was seen
 
 
+REVIEWED = "Result: Success - Review completed"  # how the summary of CodeRabbit's check run begins
 MINUTES = re.compile(r"next included review (?:will be )?available in (?:(\d+) hours?(?: and |,? )?)?(?:(\d+) (minute|second)s?)?", re.I)
 CHAT_LIMIT = re.compile(r"Rate Limit Exceeded.*?after \*\*(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC", re.S)
 SOME_LEFT = re.compile(r"; [1-9]\d* remain after this review")
 RESUMES = re.compile(r"resume on (\d{1,2}) ([A-Z][a-z]+) (\d{4})")
 # `running` is the one seen; the rest are its usual names. Any other state is an end.
 CODEX_RUNNING = ("running", "in_progress", "queued", "pending")
-STATE = re.compile(r"<!-- codex-review-state:v1 (\{[^\n]*?\}) -->")
+# Codex writes it before its first word: further down it could be a quotation.
+STATE = re.compile(r"\s*(?:<!-- [\w-]+ -->\s*)*<!-- codex-review-state:v1 (\{[^\n]*?\}) -->")
 # Codex's refusals have not been seen here. A comment that matches neither is no answer, so
 # the request times out and the next bot is asked: the same result, some minutes later.
 CODEX_LIMIT = re.compile(r"\b(?:usage|review|rate)[ -]limits?\b|\bquota\b|\bcredits\b", re.I)
@@ -150,7 +152,7 @@ def _coderabbit(v: View, pr: PullRequest, answers: list[Answer], now: datetime) 
     for r in pr.runs[CODERABBIT]:
         if r.status != "COMPLETED" or r.completed is None:
             continue
-        done = (r.conclusion == "SUCCESS" and "Result: Success - Review completed" in r.summary
+        done = (r.conclusion == "SUCCESS" and r.summary.startswith(REVIEWED)
                 and re.search(r"Generate review feedback \| Completed\b", r.summary)
                 and re.search(rf"/pull/{pr.number}\b", r.summary))
         if done:
@@ -200,7 +202,7 @@ def _cubic(v: View, pr: PullRequest, answers: list[Answer], now: datetime) -> No
 
 def _codex(v: View, pr: PullRequest, answers: list[Answer], now: datetime) -> None:
     for c in _own(pr, CODEX):
-        m = STATE.search(c.body)
+        m = STATE.match(c.body)
         if not m:
             if CODEX_SETUP.search(c.body):
                 answers.append(Answer("setup", c.created, "is not set up for the account that asked"))
@@ -279,7 +281,7 @@ def coderabbit_free_at(prs: list[PullRequest], now: datetime) -> dict[tuple[str,
             if "rate limited by coderabbit.ai" in c.body and (wait := wait_quoted(c.body)):
                 until.append(c.changed + wait)
         if not some_left:
-            until += [r.started + HOUR for r in pr.runs[CODERABBIT] if r.started and "Result: Success - Review completed" in r.summary]
+            until += [r.started + HOUR for r in pr.runs[CODERABBIT] if r.started and r.summary.startswith(REVIEWED)]
         key = (pr.repo, pr.author)
         for t in until:
             if t > now and t > free.get(key, now):

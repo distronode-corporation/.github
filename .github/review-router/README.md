@@ -83,7 +83,8 @@ What the bots find does not change the status: the open threads are `review-thre
 - A new version of the organization's own text check: one line in one file, the same `uses:`
   line with another full commit id, which is on this repository's default branch and ahead
   of the old one. If that cannot be checked, the pull request is reviewed.
-- Pull requests that change only files both CodeRabbit and cubic are set to ignore. The
+- Pull requests that change only files both CodeRabbit and cubic are set to ignore, and
+  rename none, since GitHub names a renamed file by its new name alone. The
   lists are read from the bots' own configuration on every run, never copied here. The two
   lists differ, so a file that only one of them ignores is not exempt: the other bot is
   asked. If a list cannot be read, nothing is ignored.

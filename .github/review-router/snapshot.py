@@ -74,7 +74,7 @@ fragment R on Repository {
 
 COMMENT_FIELDS = """pageInfo { hasPreviousPage startCursor }
     nodes { databaseId author { __typename login } authorAssociation editor { login } createdAt lastEditedAt body }"""
-FILE_FIELDS = "totalCount pageInfo { hasNextPage endCursor } nodes { path additions deletions }"
+FILE_FIELDS = "totalCount pageInfo { hasNextPage endCursor } nodes { path additions deletions changeType }"
 CHECK_FIELDS = """pageInfo { hasNextPage endCursor }
     nodes { __typename
       ... on CheckRun { name status conclusion startedAt checkSuite { app { databaseId } } }
@@ -93,6 +93,9 @@ fragment P on PullRequest {
     ... on ReadyForReviewEvent { createdAt }
     ... on BaseRefChangedEvent { createdAt }
     ... on AutomaticBaseChangeSucceededEvent { createdAt }
+  } }
+  moves: timelineItems(last: 100, itemTypes: [BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) { nodes {
+    __typename ... on BaseRefChangedEvent { createdAt } ... on AutomaticBaseChangeSucceededEvent { createdAt }
   } }
   comments(last: 100) { COMMENTS }
   reviews(last: 100) { nodes { id author { __typename login } state submittedAt lastEditedAt body commit { oid } } }
@@ -243,6 +246,7 @@ class PullRequest:
     reviews: list[Review] = field(default_factory=list)  # by people
     reviewers: list[tuple[str, datetime]] = field(default_factory=list)  # bots that posted a review
     files: list[tuple[str, int]] = field(default_factory=list)  # every one, or none when they are too many to read
+    renamed: bool = False  # whether a file has a new name: `files` holds that one alone
     commits: list[Commit] = field(default_factory=list)
     all_commits: bool = True  # whether `commits` holds every commit
     runs: dict[str, list[Run]] = field(default_factory=dict)  # by app login
@@ -369,7 +373,8 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
     head = node["headRefOid"]
     head_commit = next((c["commit"] for c in _nodes(node.get("head")) if c["commit"]["oid"] == head), {})
     created = when(node.get("createdAt")) or now
-    events = _nodes(node.get("timelineItems"))
+    # The base changes once more on their own: a hundred later events would push them out.
+    events = _nodes(node.get("timelineItems")) + _nodes(node.get("moves"))
     # When this head arrived: a force-push that made it, else its first check suite (GitHub
     # makes those on the push). A commit's own date is the author's word and is not used.
     forced = [t for e in events if e["__typename"] == "HeadRefForcePushedEvent"
@@ -410,7 +415,7 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
                  for r in _nodes(node.get("reviews")) if (r.get("author") or {}).get("__typename") == "User" and (t := when(r.get("submittedAt")))],
         reviewers=[(r["author"]["login"], t) for r in _nodes(node.get("reviews"))
                    if (r.get("author") or {}).get("__typename") == "Bot" and (t := when(r.get("submittedAt")))],
-        files=files,
+        files=files, renamed=any(f.get("changeType") in ("RENAMED", "COPIED") for f in _nodes(node.get("files"))),
         commits=commits, all_commits=(node.get("commits") or {}).get("totalCount", len(commits)) <= len(commits),
         runs=runs, checks=parse_checks(_nodes(rollup.get("contexts"))),
         status=(status["state"].lower(), status.get("description") or "") if status else None)
