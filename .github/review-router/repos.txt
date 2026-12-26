@@ -1,9 +1,11 @@
 # The repositories the review router covers: one name per line, in this organization.
-# Every one is public (the router reads them with a token that sees public data only),
-# and has a merge queue on its default branch. A repository is only watched and logged
-# until the variable REVIEW_ROUTER_LIVE names it too.
+# Every one is public (the router reads them with a token that sees public data only). They
+# are all of the organization's public repositories except its forks of other projects. A
+# repository is only watched and logged until the variable REVIEW_ROUTER_LIVE names it too.
 .github
 bridgewatch
+coderabbit
+cubic-config
 district-android
 district-assurance
 district-core-rust

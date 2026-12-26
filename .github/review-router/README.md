@@ -173,7 +173,7 @@ which is for the branch `main` alone. It needs exactly this, on the repositories
 The token has an end date. Each live run reads it: a warning from 14 days before, and a
 failed run from 7 days before, after its writes. Without a token that step is skipped.
 
-With 23 open pull requests a run cost 25 GraphQL points in 11 requests, about 300 points an
+With 24 open pull requests a run cost 27 GraphQL points in 13 requests, about 300 points an
 hour, where the job's token has at least 1,000. An open release pull request adds 7. A merge
 that is looked at costs one REST call and about a second of git, and a new version of the
 text check up to three REST calls. The log's last line says what a run cost.

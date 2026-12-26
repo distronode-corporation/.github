@@ -1061,6 +1061,7 @@ class FakeApi:
         self.more: list[dict[str, Any]] = []  # further pages of open pull requests
         self.editors: dict[str, Any] = {}
         self.queries: list[str] = []
+        self.now: dict[str, Any] = {}  # what the last look finds changed
 
     def add(self, name: str, *numbers: int, queue: list[dict[str, Any]] | None = None) -> None:
         self.repos[name] = {
@@ -1080,7 +1081,7 @@ class FakeApi:
         if variables:
             node = self.pulls[(variables["name"], variables["number"])]
             return {"repository": {"pullRequest": {"state": "OPEN", "isDraft": False, "headRefOid": node["headRefOid"], "comments": node["comments"],
-                                                    "commits": {"nodes": [c for c in node["commits"]["nodes"] if c["commit"]["oid"] == node["headRefOid"]]}}}}
+                                                    "commits": {"nodes": [c for c in node["commits"]["nodes"] if c["commit"]["oid"] == node["headRefOid"]]}, **self.now}}}
         out: dict[str, Any] = {"rateLimit": {"cost": 1, "remaining": 100}}
         if '"cubic-config"' in query:
             return {**out, "a": {"object": {"text": CODERABBIT_LISTS}}, "b": {"object": {"text": CUBIC_LISTS}}, "c": {"object": {"text": "* @fallback"}}}
@@ -1122,8 +1123,15 @@ class FakeGit(merges.Merges):
     def __init__(self) -> None:
         super().__init__("")
         self.answers: dict[str, list[str] | None] = {}
+        self.failures = self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
 
     def changed(self, repo: str, commit: str) -> list[str]:
+        if self.failures:
+            self.failures -= 1
+            raise merges.Unknown("git exit status 128")
         if (found := self.answers.get(commit)) is None:
             raise merges.Unknown("git `x`")
         return found
@@ -1214,6 +1222,12 @@ class Whole(unittest.TestCase):
         self.act(ops)
         self.assertEqual(self.api.writes, [])
         self.node["headRefOid"] = self.head
+        for changed in ({"isDraft": True}, {"state": "CLOSED"}):
+            self.api.now = changed
+            self.act(ops)
+            self.assertEqual(self.api.writes, [])
+            self.assertIn("it changed since", self.lines[-1])
+        self.api.now = {}
         passer_by = {**comment_node(53, "stranger", "@codex review", NOW), "authorAssociation": "NONE"}
         self.node["comments"]["nodes"] = [passer_by, comment_node(51, "some-app", "@codex review", NOW, "Bot"), comment_node(52, ME, "thanks", NOW)]
         self.act(ops)
@@ -1510,6 +1524,14 @@ class Whole(unittest.TestCase):
         ops = self.go()
         self.assertEqual([o["status"] and o["status"][0] for o in ops], ["pending", None])
         self.assertRegex(ops[0]["status"][1], "^#253, with the same commit: Asked C")
+        # The other way around: 253 was read, and 254 was not.
+        for node in (self.node, other):
+            head = next(c["commit"] for c in node["commits"]["nodes"] if c["commit"]["oid"] == self.head)
+            head["coderabbit"] = {"nodes": [{"checkRuns": {"nodes": [{**CR_DONE, "status": "COMPLETED", "summary": re.sub(r"/pull/\d+", "/pull/253", CR_DONE["summary"])}]}}]}
+        ops = self.go()
+        self.assertEqual([o["status"] and o["status"][0] for o in ops], [None, "pending"])
+        self.assertRegex(ops[1]["status"][1], "^#254, with the same commit: ")
+        other = self.two_on_one_head()
         # Both passed: one success.
         self.node["reviews"] = {"nodes": [self.override(OWNER)]}
         self.assertEqual([o["status"] and o["status"][0] for o in self.go()], ["success", None])
@@ -1574,7 +1596,10 @@ class Whole(unittest.TestCase):
         self.api.add("app", 143)
         self.api.compare = {merge["parents"]["nodes"][1]["oid"]: {"ahead_by": 0}}
         self.git.answers[merge["oid"]] = []
-        self.assertEqual(self.go()[0]["status"][0], "success")
+        self.assertEqual((self.go()[0]["status"][0], self.git.closed), ("success", 1))
+        for failures, state in ((1, "success"), (2, "pending")):  # one more try, and no third
+            self.git.failures = failures
+            self.assertEqual(self.go()[0]["status"][0], state)
         self.git.answers[merge["oid"]] = ["Sources/A.swift"]
         self.assertEqual(self.go()[0]["status"][0], "pending")
         self.git.answers.clear()
@@ -1721,7 +1746,7 @@ class Whole(unittest.TestCase):
 
     def test_the_list_of_repositories(self) -> None:
         names = router.load_repos()
-        self.assertEqual((len(names), len(set(names))), (17, 17))
+        self.assertEqual((len(names), len(set(names))), (19, 19))
 
     def test_drafts_and_other_bases(self) -> None:
         self.assertTrue(snapshot.considered("release/2", False, "main") and snapshot.considered("main", False, "main"))
