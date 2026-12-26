@@ -179,7 +179,7 @@ not set up for the account that asks, the run logs an error.
 
 | Name (repository variable unless noted) | Effect |
 | --- | --- |
-| `REVIEW_ROUTER_LIVE` | `all`, or a comma-separated list of repositories to write in. Unset: log only. A name that is not in `repos.txt` fails the run |
+| `REVIEW_ROUTER_LIVE` | `all`, or a comma-separated list of repositories to write in. Unset or empty: log only. A name that is not in `repos.txt` fails the run, and so does a value of only spaces or commas |
 | `REVIEW_ROUTER_BOTS` | The bots and their order; default `coderabbit,cubic,codex` |
 | `REVIEW_ROUTER_QUIET_MINUTES` | Minutes without a push before a request; default 5 |
 | `REVIEW_ROUTER_LARGE_LINES` | Above this many changed lines a pull request is Codex's alone; default 1000, `0` for no such rule |

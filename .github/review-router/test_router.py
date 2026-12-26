@@ -2310,6 +2310,7 @@ class Whole(unittest.TestCase):
         def config(**env: str) -> router.Config:
             return router.Config.from_env(env, ["app", "two"])
         self.assertFalse(config().is_live("app"))
+        self.assertFalse(config(REVIEW_ROUTER_LIVE="", HAS_TOKEN="true").is_live("app"))
         self.assertTrue(config(REVIEW_ROUTER_LIVE="app, two", HAS_TOKEN="true").is_live("two"))
         self.assertFalse(config(REVIEW_ROUTER_LIVE="app", HAS_TOKEN="true").is_live("two"))
         self.assertEqual(config(REVIEW_ROUTER_BOTS="codex,cubic,codex").order, ["codex", "cubic"])
@@ -2317,6 +2318,7 @@ class Whole(unittest.TestCase):
         self.assertEqual([config(REVIEW_ROUTER_LARGE_LINES=x).large for x in ("", "0", "250")], [1000, 0, 250])
         self.assertEqual(config(REVIEW_ROUTER_PATIENCE_MINUTES="15").patience, timedelta(minutes=15))
         for bad in ({"REVIEW_ROUTER_LIVE": "typo"}, {"REVIEW_ROUTER_LIVE": "all,app"}, {"REVIEW_ROUTER_BOTS": "x"},
+                    {"REVIEW_ROUTER_LIVE": " "}, {"REVIEW_ROUTER_LIVE": " , ,"}, {"REVIEW_ROUTER_LIVE": " ", "DRY_RUN": "true"},
                     {"REVIEW_ROUTER_PATIENCE_MINUTES": "-1"}, {"REVIEW_ROUTER_LARGE_LINES": "1k"}, {"REVIEW_ROUTER_PATIENCE_MINUTES": "121"}, {"REVIEW_ROUTER_QUIET_MINUTES": "x"}, {"REVIEW_ROUTER_QUIET_MINUTES": "999"}):
             with self.assertRaises(ValueError):
                 config(**bad)
