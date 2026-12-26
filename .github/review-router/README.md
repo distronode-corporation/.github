@@ -40,9 +40,9 @@ What the bots find does not change the status: the open threads are `review-thre
 - **Never two bots.** Any unanswered request holds the router back, whoever posted it: the
   router, a person with a role in the organization, or another tool. So does a bot's own
   running check. A request in a fenced code block is a quotation and does not count. Just
-  before a request it looks at the pull request again: after a push, somebody's request, or
-  a bot that queued a check, began, answered or wrote since, it posts no request, and the
-  status says why. GitHub has no lock for this, so a request that somebody else posts in the
+  before a request it looks at the pull request again: after a push, a new base branch,
+  somebody's request, or a bot that queued a check, began, answered or wrote since, it posts
+  no request, and the status says why. GitHub has no lock for this, so a request that somebody else posts in the
   very same second can still bring a second bot.
 - **A success is decided twice.** The successes are written last, one at a time. Right
   before each, its pull request, or for a merge group the queue up to it, is read again and

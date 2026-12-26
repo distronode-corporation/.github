@@ -1081,6 +1081,7 @@ class Parsing(unittest.TestCase):
         self.assertEqual([r.id for r in snapshot.parse_runs(HEAD, suite)], [160450352504, 0])
         self.assertIn("databaseId name", snapshot.PR_FRAGMENT)
         self.assertIn("databaseId name", router.STILL)
+        self.assertIn("headRefOid baseRefName", router.STILL)
 
     def test_check_states(self) -> None:
         def run(status: str, conclusion: str | None) -> dict[str, Any]:
@@ -1239,6 +1240,7 @@ class FakeApi:
         self.queries: list[str] = []
         self.now: dict[str, Any] = {}  # what the last look finds changed
         self.history: dict[str, list[dict[str, Any]]] = {}  # statuses by commit
+        self.shown: dict[str, Any] = {}  # and the newest of each context, or the error it gives
 
     def add(self, name: str, *numbers: int, queue: list[dict[str, Any]] | None = None) -> None:
         self.repos[name] = {
@@ -1257,7 +1259,8 @@ class FakeApi:
             return {"rateLimit": {"cost": 2}, "repository": {"pullRequest": self.origins[(variables["name"], variables["number"])]}}
         if variables:
             node = self.pulls[(variables["name"], variables["number"])]
-            return {"repository": {"pullRequest": {"state": "OPEN", "isDraft": False, "headRefOid": node["headRefOid"], "comments": node["comments"],
+            return {"repository": {"pullRequest": {"state": "OPEN", "isDraft": False, "headRefOid": node["headRefOid"], "baseRefName": node["baseRefName"],
+                                                    "comments": node["comments"],
                                                     "commits": {"nodes": [c for c in node["commits"]["nodes"] if c["commit"]["oid"] == node["headRefOid"]]}, **self.now}}}
         out: dict[str, Any] = {"rateLimit": {"cost": 1, "remaining": 100}}
         if '"cubic-config"' in query:
@@ -1276,6 +1279,10 @@ class FakeApi:
     def get(self, path: str) -> Any:
         if found := re.fullmatch(r"/repos/org/app/commits/(\w{40})/statuses\?per_page=100&page=1", path):
             return self.history.get(found[1])
+        if found := re.fullmatch(r"/repos/org/app/commits/(\w{40})/status\?per_page=100", path):
+            if isinstance(there := self.shown.get(found[1]), Exception):
+                raise there
+            return {"statuses": there or []}
         if (exact := path.split("/compare/")[-1].split("?")[0]) in self.compared:
             return self.compared[exact]
         return self.compare[re.search(r"\.\.\.(\w+)", path)[1]]  # type: ignore[index]
@@ -1376,6 +1383,11 @@ class Whole(unittest.TestCase):
             self.assertNotIn("@", comment[2]["body"])
             self.assertFalse(bot.asked_in(comment[2]["body"]))
 
+    def test_a_request_on_a_pull_request_into_a_release_branch(self) -> None:
+        self.node["baseRefName"] = "release/9.2"
+        self.assertEqual(self.act(self.go()), 0)
+        self.assertEqual(self.api.writes[0], ("POST", "/repos/org/app/issues/253/comments", {"body": "@coderabbitai review"}))
+
     def test_the_next_pass_waits_and_writes_nothing_twice(self) -> None:
         self.act(self.go())
         nodes = self.node["comments"]["nodes"]
@@ -1426,7 +1438,7 @@ class Whole(unittest.TestCase):
         self.act(ops)
         self.only_pending("")
         self.node["headRefOid"] = self.head
-        for changed in ({"isDraft": True}, {"state": "CLOSED"}):
+        for changed in ({"isDraft": True}, {"state": "CLOSED"}, {"baseRefName": "release/9.2"}):
             self.api.now = changed
             self.act(ops)
             self.only_pending("it changed since")
@@ -1697,6 +1709,38 @@ class Whole(unittest.TestCase):
             self.assertEqual((self.status, [o["status"][1] for o in ops if o["repo"] == "app"]), (1, [router.UNREAD] if fail == "app253" else []))
             self.assertEqual(len([o for o in ops if o["repo"] == "two"]), 1)
             self.assertTrue(any(x.startswith("::error::app") for x in self.lines))
+
+    def runs(self, times: int) -> list[str]:
+        """What so many runs in a row write on the head, when each sees what the last one left."""
+        wrote = []
+        for _ in range(times):
+            self.act(self.go())
+            for _, path, body in self.api.writes:
+                if path.endswith(f"/statuses/{self.head}"):
+                    wrote.append(body["description"])
+                    status = {"state": body["state"], "context": body["context"], "description": body["description"]}
+                    self.api.shown[self.head] = [{"state": "success", "context": "ci", "description": None}, status]
+                    self.node["head"]["nodes"][0]["commit"]["status"] = {"context": {**status, "state": status["state"].upper()}}
+            self.api.writes.clear()
+        return wrote
+
+    def test_a_lasting_fault_writes_its_status_once(self) -> None:
+        # GitHub takes 1,000 statuses per commit, and a success has to fit in after the fault.
+        self.api.fail = "app253"
+        self.assertEqual(self.runs(3), [router.UNREAD])
+        self.api.shown[self.head] = [{"state": "success", "context": "bot-review", "description": router.UNREAD}]
+        self.assertEqual(self.runs(1), [router.UNREAD])  # an earlier success never stays
+        self.api.shown[self.head] = ApiError("GET: HTTP 502")
+        self.assertEqual(self.runs(1), [router.UNREAD])
+        self.api.fail = ""
+        post = self.api.post
+        def locked(path: str, body: dict[str, Any]) -> Any:
+            if path.endswith("/comments"):
+                raise ApiError("POST: HTTP 403")
+            return post(path, body)
+        with mock.patch.object(self.api, "post", side_effect=locked):
+            self.assertEqual(self.runs(3), ["No request posted: GitHub gave an error"])
+        self.assertEqual(self.runs(1), ["Asked CodeRabbit at 12:00 UTC"])
 
     def another(self, number: int) -> dict[str, Any]:
         """A pull request like the first, with a head of its own."""

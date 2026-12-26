@@ -326,7 +326,7 @@ class Pass:
         op = {
             "kind": "pull", "repo": pr.repo, "number": pr.number, "head": pr.head, "status": None,
             "ask": {"bot": d.ask.bot.key, "body": d.ask.body, "after": max((c.id for c in pr.comments), default=0), "account": self.config.account,
-                    "signs": {k: max(v.signs).isoformat() for k, v in views.items() if v.signs},
+                    "base": pr.base, "signs": {k: max(v.signs).isoformat() for k, v in views.items() if v.signs},
                     "runs": {k: bots.run_ids(pr.runs.get(v.bot.login, []), pr.head) for k, v in views.items()}} if d.ask else None,
             "comment": {"id": own.id if own else 0, "body": body, "asked": asked}
             if wants_comment and (d.ask or own is None or own.body.strip() != body.strip()) else None}
@@ -412,7 +412,7 @@ def plan(api: Api, config: Config, names: list[str], git: Merges, run: int = 0, 
 STILL = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state isDraft headRefOid
+    state isDraft headRefOid baseRefName
     comments(last: 100) { COMMENTS }
     commits(last: 1) { nodes { commit { oid
       coderabbit: checkSuites(first: 1, filterBy: {appId: 347564}) { RUNS }
@@ -424,11 +424,11 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 
 def _overtaken(api: Api, owner: str, op: dict[str, Any]) -> str:
-    """Why the request is no longer right: a push, somebody else's request, or a bot that
-    was seen since the plan was made: its check run came, began or ended, or it
-    wrote. The rest of the pass took a minute or so, and others post here too."""
+    """Why the request is no longer right: a push, another base branch, somebody
+    else's request, or a bot that was seen since the plan was made: its check run came,
+    began or ended, or it wrote. The rest of the pass took a minute or so, and others post here too."""
     pr = (api.graphql(STILL, {"owner": owner, "name": op["repo"], "number": op["number"]}).get("repository") or {}).get("pullRequest")
-    if not pr or pr["state"] != "OPEN" or pr["isDraft"] or pr["headRefOid"] != op["head"]:
+    if not pr or pr["state"] != "OPEN" or pr["isDraft"] or (pr["headRefOid"], pr["baseRefName"]) != (op["head"], op["ask"]["base"]):
         return "it changed since"
     comments = parse_comments(pr["comments"]["nodes"])
     for c in comments:
@@ -486,6 +486,15 @@ def _request(api: Api, read: Api, owner: str, op: dict[str, Any], out: Callable[
     return "", 0
 
 
+def _shown(read: Api, path: str) -> list[str] | None:
+    """The `bot-review` status a commit has now; None when there is none, or it cannot be read."""
+    try:
+        found = (read.get(path) or {}).get("statuses") or []
+    except ApiError:
+        return None
+    return next(([x["state"], x.get("description") or ""] for x in found if x["context"] == CONTEXT), None)
+
+
 def _carry_out(api: Api, read: Api, owner: str, op: dict[str, Any], run_url: str, out: Callable[[str], None]) -> int:
     where, base = f"{op['repo']}#{op['number']}", f"/repos/{owner}/{op['repo']}"
     status, comment, failed = op["status"], op["comment"], 0
@@ -493,6 +502,11 @@ def _carry_out(api: Api, read: Api, owner: str, op: dict[str, Any], run_url: str
         no, failed = _request(api, read, owner, op, out)
         if no:  # the status is written all the same: an earlier success must not stay
             status, comment = status and ["pending", plain(f"No request posted: {no}", 140)], None
+    # These two come back in every run while the fault lasts, and GitHub takes 1,000 statuses
+    # per commit: after that not even a success. What cannot be read is written.
+    if status and (status[1] == UNREAD or status[1].startswith("No request posted: ")):
+        if _shown(read, f"{base}/commits/{op['head']}/status?per_page=100") == status:
+            status = None
     try:
         if status:
             state, why = status
