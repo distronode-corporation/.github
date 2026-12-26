@@ -80,6 +80,8 @@ class Config:
             return [x.strip() for x in (env.get(key) or default).split(",") if x.strip()]
 
         live = names("REVIEW_ROUTER_LIVE")
+        if env.get("REVIEW_ROUTER_LIVE") and not live:  # the run would be named "live" and do nothing
+            raise ValueError("REVIEW_ROUTER_LIVE is set and names no repository; delete the variable to switch the router off")
         unknown = [x for x in live if x != "all" and x not in repos]
         if unknown:
             raise ValueError(f"REVIEW_ROUTER_LIVE names {', '.join(unknown)}, not in repos.txt")
