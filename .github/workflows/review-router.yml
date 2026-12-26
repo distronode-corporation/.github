@@ -25,7 +25,7 @@ run-name: >-
 #
 # Two tokens. `plan` reads (public data only) with this job's own token, which can write
 # nothing. `act` carries out the plan with REVIEW_ROUTER_TOKEN; no other step gets it. It
-# looks once more before each request, with the job's own token.
+# looks once more before each request and before each success, with the job's own token.
 on:
   schedule:
     - cron: '*/5 * * * *' # every 5 minutes; GitHub may start a scheduled run late

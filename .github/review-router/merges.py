@@ -1,11 +1,13 @@
-"""Which files of a merge commit differ from the merge that git makes by itself.
+"""Which files of a merge commit somebody had a hand in: the ones that differ from the merge
+git makes by itself, and the ones git could not merge.
 
 GitHub's API does not answer that, so git does: `git merge-tree` merges the two parents, in
-their order, and the tree it makes is compared with the commit's own. It runs in a bare
-clone without file contents (git fetches the few it needs), in a temporary folder, made
-only when a merge has to be looked at. Everything read is public: git gets no token, no
-checkout is made, and no configuration or attribute file, the machine's, the user's or the
-repository's, has a say in the merge.
+their order, names its conflicts, and the tree it makes is compared with the commit's own.
+A file with a conflict counts whatever the trees say: a person chose what it holds. It
+runs in a bare clone without file contents (git fetches the few it needs), in a temporary
+folder, made only when a merge has to be looked at. Everything read is public: git gets no
+token, no checkout is made, and no configuration or attribute file, the machine's, the
+user's or the repository's, has a say in the merge.
 """
 
 from __future__ import annotations
@@ -28,23 +30,26 @@ class Unknown(Exception):
 
 
 class Merges:
-    def __init__(self, home: str) -> None:
-        """`home` is what comes before a repository's name in its address."""
+    def __init__(self, home: str, known: dict[tuple[str, str], list[str]] | None = None, seconds: float | None = None) -> None:
+        """`home` is what comes before a repository's name in its address. `known` are
+        answers of before: a commit never changes. `seconds` is for all git calls."""
         self.home = home
+        self.seconds = ALL_SECONDS if seconds is None else seconds
         self.folder: tempfile.TemporaryDirectory[str] | None = None
         self.clones: dict[str, str] = {}
-        self.known: dict[tuple[str, str], list[str]] = {}
+        self.known = dict(known or {})
         self.spent = 0.0
+        self.status = 0  # of the last git call
 
     def close(self) -> None:
         if self.folder:
             self.folder.cleanup()
 
     def _git(self, *args: str, ok: tuple[int, ...] = (0,)) -> str:
-        assert self.folder
-        left = ALL_SECONDS - self.spent
+        left = self.seconds - self.spent
         if left <= 0:
-            raise Unknown("no time left in this pass")
+            raise Unknown("no time left for git")
+        self.folder = self.folder or tempfile.TemporaryDirectory(prefix="review-router-")
         env = {"PATH": os.environ.get("PATH", ""), "HOME": self.folder.name, "XDG_CONFIG_HOME": self.folder.name, "LC_ALL": "C",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
                "GIT_NO_REPLACE_OBJECTS": "1"}
@@ -56,21 +61,21 @@ class Merges:
             raise Unknown(f"git {type(e).__name__}") from None
         finally:
             self.spent += time.monotonic() - start
+        self.status = done.returncode
         if done.returncode not in ok:
             raise Unknown(f"git exit status {done.returncode}")
         return done.stdout.decode("utf-8", "surrogateescape")
 
     def _clone(self, repo: str) -> str:
         if repo not in self.clones:
-            self.folder = self.folder or tempfile.TemporaryDirectory(prefix="review-router-")
-            path = tempfile.mkdtemp(suffix=".git", dir=self.folder.name)
+            path = f"{len(self.clones)}-{time.monotonic_ns()}.git"
             self._git("clone", "--quiet", "--bare", "--single-branch", "--filter=blob:none", "--template=", f"{self.home}/{repo}.git", path)
             self.clones[repo] = path
         return self.clones[repo]
 
     def changed(self, repo: str, commit: str) -> list[str]:
-        """The files in which this merge is not git's own; none when it is. Raises Unknown
-        for everything that is not a clear answer."""
+        """The files in which this merge is not git's own, or had a conflict; none when git
+        makes the same by itself. Raises Unknown for everything that is no clear answer."""
         if not SHA.fullmatch(commit) or not re.fullmatch(r"[\w.-]+", repo):
             raise Unknown("not a commit")
         if (repo, commit) not in self.known:
@@ -79,10 +84,12 @@ class Merges:
             *parents, tree = self._git("-C", path, "show", "-s", "--format=%P %T", commit).split()
             if len(parents) != 2:
                 raise Unknown(f"{len(parents)} parents")
-            # 1: with conflicts, which are in the tree as git leaves them.
-            made = self._git("-C", path, "merge-tree", "--write-tree", "--no-messages", *parents, ok=(0, 1)).split("\n")[0]
-            if not SHA.fullmatch(made):
-                raise Unknown("no tree")
-            names = self._git("-C", path, "diff-tree", "-r", "-z", "--name-only", made, tree) if made != tree else ""
-            self.known[(repo, commit)] = [n for n in names.split("\0") if n]
+            # The tree, then each file with a conflict. 1: there are conflicts.
+            made, *conflicts = self._git("-C", path, "merge-tree", "--write-tree", "-z", "--name-only", "--no-messages", *parents, ok=(0, 1)).split("\0")
+            names = {n for n in conflicts if n}
+            if not SHA.fullmatch(made) or (self.status == 1) != bool(names):
+                raise Unknown("no clear answer")
+            if made != tree:
+                names |= {n for n in self._git("-C", path, "diff-tree", "-r", "-z", "--name-only", made, tree).split("\0") if n}
+            self.known[(repo, commit)] = sorted(names)
         return self.known[(repo, commit)]

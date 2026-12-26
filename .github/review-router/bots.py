@@ -119,6 +119,11 @@ def signs(login: str, runs: list[Run], comments: list[Comment]) -> list[datetime
         t for c in comments if c.bot and c.author == login for t in (c.created, c.changed)]
 
 
+def unstarted(runs: list[Run], head: str) -> int:
+    """A bot's check runs on the head that wait and name no time yet: `signs` has none of them."""
+    return sum(r.commit == head and r.status != "COMPLETED" and r.started is None for r in runs)
+
+
 def wait_quoted(text: str) -> timedelta | None:
     m = MINUTES.search(text)
     if not m or not (m[1] or m[2]):

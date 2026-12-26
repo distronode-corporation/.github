@@ -18,12 +18,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable
 
-from bots import BOTS, FENCED, Answer, Bot, View
+from bots import BOTS, Answer, Bot, View
 from ignored import Rules
 from snapshot import CONTEXT, Commit, Origin, PullRequest, Review, plain
 
 OVERRIDE = "bot-review-override"
-OVERRIDE_LINE = re.compile(rf"^[ \t]*{OVERRIDE}[ \t]*\r?$", re.M)
+# The first line of a review that is not blank, and nothing else on it.
+OVERRIDE_LINE = re.compile(rf"(?:[ \t\r]*\n)*{OVERRIDE}[ \t\r]*(?:\n|\Z)")
 CUBIC_MAX_LINES = 3000
 # The two files a version bump of the organization's text check changes, one line of one.
 BUMPED = (".github/workflows/public-hygiene.yml", ".github/workflows/public-text.yml")
@@ -161,14 +162,16 @@ def exempt(pr: PullRequest, facts: Facts) -> str:
 
 
 def overridden(pr: PullRequest, facts: Facts, log: list[str]) -> str:
-    """The code owner who reviewed this very head with the override on a line of its own,
-    or "". GitHub records the commit a review was submitted on."""
+    """The code owner who reviewed this very head with the override as the first line, or "".
+    GitHub records the commit a review was submitted on."""
     ignored = ""
     for x in sorted(pr.reviews, key=lambda x: x.at, reverse=True):
-        if x.state not in ("APPROVED", "COMMENTED") or x.commit != pr.head or not OVERRIDE_LINE.search(FENCED.sub("", x.body)):
+        if x.state not in ("APPROVED", "COMMENTED") or x.commit != pr.head or OVERRIDE not in x.body:
             continue
         if x.author.lower() not in facts.owners:
             why = "is not a code owner"
+        elif not OVERRIDE_LINE.match(x.body):
+            why = "wrote it where it is not the first line of the review"
         elif pr.base_since and x.at <= pr.base_since:
             why = "wrote it before the base branch changed"
         elif x.edited and set(facts.editors(x) or [""]) != {x.author}:
@@ -184,20 +187,25 @@ def overridden(pr: PullRequest, facts: Facts, log: list[str]) -> str:
 def ci(pr: PullRequest, facts: Facts) -> str:
     """Why the CI checks do not allow a review yet, or "". Where the branch requires none
     (a release branch), every check there is has to be done and green. Of a commit status
-    GitHub does not say which app set it, so its name is enough."""
+    GitHub does not say which app set it, so it stands for a check of an app that has no
+    check run of that name."""
     newest: dict[tuple[str, int | None], str] = {}
     for c in sorted(pr.checks, key=lambda c: (c.at is not None, c.at or facts.now)):
         newest[(c.name, c.app)] = c.state
     if pr.base == pr.default_branch and facts.required:
         wanted = [(name, app) for name, app in facts.required if name not in NOT_CI]
-        states = {name: [s for (n, a), s in newest.items() if n == name and (app is None or a in (app, None))] for name, app in wanted}
+        states = {}
+        for name, app in wanted:
+            of = {a: s for (n, a), s in newest.items() if n == name}
+            found = list(of.values()) if app is None else [of[a] for a in (app, None) if a in of][:1]
+            states.setdefault(name, []).extend(found or ["running"])
     else:
         states = {}
         for (n, _), s in newest.items():
             if n not in NOT_CI:
                 states.setdefault(n, []).append(s)
     failed = sorted(n for n, s in states.items() if "failed" in s)
-    running = sorted(n for n, s in states.items() if n not in failed and (not s or "running" in s))
+    running = sorted(n for n, s in states.items() if n not in failed and "running" in s)
     if failed:  # the end of the sentence must outlast a long name
         return f"Waits for CI: {plain(failed[0], 60)} did not pass" + (f", and {len(failed) - 1} more" if len(failed) > 1 else "")
     if running:

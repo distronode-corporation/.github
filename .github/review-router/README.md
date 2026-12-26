@@ -40,7 +40,12 @@ What the bots find does not change the status: the open threads are `review-thre
 - **Never two bots.** Any unanswered request holds the router back, whoever posted it: the
   router, a person with a role in the organization, or another tool. So does a bot's own
   running check. Just before a request it looks at the pull request again: after a push,
-  somebody's request, or a bot that began, answered or wrote since, it posts nothing.
+  somebody's request, or a bot that queued a check, began, answered or wrote since, it
+  posts nothing.
+- **A success is decided twice.** The successes are written last. Right before, the
+  repository is read again and decided again by the same code, and a success is written
+  only when this second look gives it for the same commit. If not, the commit gets what the
+  second look says. It asks no bot, and uses what git said about merges in the first look.
 - **Large pull requests** are Codex's alone: more than 1,000 changed lines (added and
   removed), without lock files and generated files, which is what CodeRabbit's list of
   ignored files is. If the files are too many to read, every line counts. CodeRabbit and
@@ -54,13 +59,16 @@ What the bots find does not change the status: the open threads are `review-thre
   request is for the new commits only, unless what the bot read is gone (a force-push).
 - **Merges from the base branch** need no new review when they add nothing: the merged
   parent is in the base branch, and the merge is the one git makes by itself from the two
-  parents (`merges.py`). It may differ in files both CodeRabbit and cubic are set to ignore
-  and in the root `CHANGELOG.md`. Any other difference, a merge of more than two parents,
-  and one that git gives no clear answer about get a review. cubic does not read a merge
-  commit, so that review is another bot's.
+  parents, without a conflict (`merges.py`). Files both CodeRabbit and cubic are set to
+  ignore and the root `CHANGELOG.md` may differ or have had a conflict. Any other
+  difference or conflict, a merge of more than two parents, and one that git gives no
+  clear answer about get a review. cubic does not read a merge commit, so that review is
+  another bot's.
 - **Two pull requests with the same head** share one status, since a status belongs to a
   commit: `success` when both pass, or else what the other one waits for.
-- **Release branches** require no CI checks, so there every check on the head must be green.
+- **CI checks** are the ones the default branch requires. A check that belongs to an app is
+  that app's check run; a commit status of the same name counts when the app has none.
+  Release branches require no CI checks, so there every check on the head must be green.
 - **A merge group** is a new commit that no bot reads. It gets `success` when its pull
   request and all ahead of it pass in the same run, on the very commits that were queued.
 
@@ -87,12 +95,14 @@ for it.
 
 ### Override
 
-A code owner submits a review of the pull request, as a comment or an approval, with
-`bot-review-override` on a line of its own. It holds for exactly the commit that GitHub
+A code owner submits a review of the pull request, as a comment or an approval, whose first
+line is `bot-review-override`: from the first column, with nothing else on it. Only empty
+lines may come before it, and anything may follow below. Anywhere else in a review it does
+not count. It holds for exactly the commit that GitHub
 records for that review, so a push ends it, and so does another base branch. A code owner is
 a user named in the repository's CODEOWNERS (or, where that names only teams, in this
 repository's). The review counts while it is not dismissed and only its author has edited
-it. To take it back, edit the line out. One that does not count is logged with the reason.
+it. To take it back, edit the line out or dismiss the review. One that does not count is logged with the reason.
 
 ### What it repeats
 
@@ -131,8 +141,14 @@ No verdict is ever taken from the marker.
 - A limit one pull request ran into holds for all that share it, merged ones included.
 - CodeRabbit takes 25 messages an hour from one account; the router stops at 20.
 - At most 6 requests per run, in the live repositories.
-- 300 open pull requests of a repository are read, the last changed first. More than that
-  fails the run, after its writes.
+- Up to 60 pull requests over all repositories, every one is read in every run. When there
+  are more, a run reads those in a merge queue, up to 20 in turn, and then the ones that
+  changed last; with each, all that share its head. The turn goes by the run's number, so
+  every one is read within a number of runs that the log names. One that is not read keeps
+  its status and gets no request. Closed ones that changed in the last 2 hours are read
+  too, for what the bots said there: at most 10 when there are more than 60 in all.
+- 1,000 open pull requests of a repository are listed, the last changed first. More than
+  that fails the run, after its writes.
 
 A replay of the real pull requests since 7 December 2026 gives about 9 Codex reviews a day
 with all three bots in use, and about 22 (52 on the worst day) while cubic is out of lines
@@ -173,10 +189,12 @@ which is for the branch `main` alone. It needs exactly this, on the repositories
 The token has an end date. Each live run reads it: a warning from 14 days before, and a
 failed run from 7 days before, after its writes. Without a token that step is skipped.
 
-With 24 open pull requests a run cost 27 GraphQL points in 13 requests, about 300 points an
-hour, where the job's token has at least 1,000. An open release pull request adds 7. A merge
-that is looked at costs one REST call and about a second of git, and a new version of the
-text check up to three REST calls. The log's last line says what a run cost.
+With 27 open pull requests a run cost 26 GraphQL points in 12 requests, about 300 points an
+hour, where the job's token has at least 1,000. With 73 pull requests read in full it was 60
+points in 12 seconds, so a full run fits too. The second look costs 3 points for each
+repository with a success to write. An open release pull request adds 7. A merge that is
+looked at costs one REST call and about a second of git, and a new version of the text
+check up to three REST calls. The log's last line says what the plan cost.
 
 ## Files
 

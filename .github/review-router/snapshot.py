@@ -17,6 +17,7 @@ against patterns; it is never run.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -36,12 +37,16 @@ REPOS_PER_QUERY = 6
 PRS_PER_QUERY = 4
 WORKERS = 4
 MAX_PAGES = 10
-# Further pages of a repository's open pull requests, so 300 in all, the last changed first.
-MAX_OPEN_PAGES = 2
+# Further pages of the short list of a repository's open pull requests, so 1,000 in all.
+MAX_OPEN_PAGES = 9
+# Pull requests read in full in one run, over all repositories. Each costs under a point,
+# and the job's token has 1,000 an hour, which is 83 for each of twelve runs. When there are
+# more, some of the places go to a part of them in turn, and at most so many to closed ones.
+MAX_FULL, IN_TURN, MAX_CLOSED = 60, 20, 10
 # Closed pull requests are read in full when they changed within this time.
 RECENT = timedelta(hours=2)
 
-OPEN_FIELDS = "pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefOid }"
+OPEN_FIELDS = "pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefOid updatedAt }"
 REPO_FRAGMENT = """
 fragment R on Repository {
   nameWithOwner
@@ -50,7 +55,7 @@ fragment R on Repository {
   } } } }
   owners: object(expression: "HEAD:.github/CODEOWNERS") { ... on Blob { text } }
   coderabbit: object(expression: "HEAD:.coderabbit.yaml") { ... on Blob { text } }
-  mergeQueue { entries(first: 20) { nodes {
+  mergeQueue { entries(first: 100) { nodes {
     position
     headCommit { oid status { context(name: "bot-review") { state description } } }
     pullRequest { number headRefOid }
@@ -275,9 +280,12 @@ class Repo:
     recent: list[PullRequest] = field(default_factory=list)
     old_cubic_runs: list[Run] = field(default_factory=list)
     queue: list[QueueEntry] = field(default_factory=list)
-    wanted: list[int] = field(default_factory=list)
-    heads: dict[int, str] = field(default_factory=dict)  # of every pull request in `wanted`
-    wanted_recent: list[int] = field(default_factory=list)
+    heads: dict[int, str] = field(default_factory=dict)  # of every open pull request it decides on
+    changed: dict[int, datetime] = field(default_factory=dict)  # and when each last changed
+    queued: set[int] = field(default_factory=set)
+    closed: dict[int, datetime] = field(default_factory=dict)  # changed in the last hours
+    wanted: list[int] = field(default_factory=list)  # what this run reads in full, of `heads`
+    wanted_recent: list[int] = field(default_factory=list)  # and of `closed`
 
 
 @dataclass
@@ -289,6 +297,8 @@ class Snapshot:
     requests: int = 0
     cost: int = 0
     remaining: int | None = None
+    waiting: int = 0  # open pull requests that this run does not read
+    turns: int = 1  # each of those is read within so many runs
 
 
 def considered(base: str, draft: bool, default_branch: str) -> bool:
@@ -433,20 +443,51 @@ def parse_repo(node: dict[str, Any], central_coderabbit: str, now: datetime) -> 
     repo = Repo(name=name, default_branch=branch, required=sorted(required, key=lambda x: (x[0], x[1] or 0)),
                 owners=code_owners(_text(node.get("owners"))),
                 coderabbit_ignores=coderabbit_rules(central_coderabbit, _text(node.get("coderabbit"))))
-    repo.heads = {p["number"]: p["headRefOid"] for p in _nodes(node["open"]) if considered(p["baseRefName"], p["isDraft"], branch)}
-    repo.wanted = list(repo.heads)
+    for p in _nodes(node["open"]):
+        if considered(p["baseRefName"], p["isDraft"], branch):
+            repo.heads[p["number"]], repo.changed[p["number"]] = p["headRefOid"], when(p.get("updatedAt")) or now
     for p in _nodes(node.get("closed")):
-        if (when(p.get("updatedAt")) or now) >= now - RECENT:
-            repo.wanted_recent.append(p["number"])
+        if (at := when(p.get("updatedAt")) or now) >= now - RECENT:
+            repo.closed[p["number"]] = at
         for c in (x["commit"] for x in _nodes(p.get("commits"))):
             repo.old_cubic_runs += parse_runs(c["oid"], c.get("cubic"))
     for e in _nodes((node.get("mergeQueue") or {}).get("entries")):
         pr, commit = e.get("pullRequest"), e.get("headCommit")
+        repo.queued |= {pr["number"]} if pr else set()
         if not pr or not commit:
             continue  # its merge group is not built yet
         mark = (commit.get("status") or {}).get("context")
         repo.queue.append(QueueEntry(e.get("position") or 0, pr["number"], pr["headRefOid"], commit["oid"], (mark["state"].lower(), mark.get("description") or "") if mark else None))
     return repo
+
+
+def with_same_head(repo: Repo, numbers: set[int]) -> list[int]:
+    """These and every other one with the head of one of these, which share its status."""
+    heads = {repo.heads[n] for n in numbers if n in repo.heads}
+    return [n for n, head in repo.heads.items() if head in heads]
+
+
+def choose(snap: Snapshot, run: int) -> None:
+    """Which pull requests this run reads in full: all of them, up to MAX_FULL. When there
+    are more: those in a merge queue, a part in turn, and the ones that changed last. The
+    turn is the run's number and the pull request's, both modulo a power of two, so each
+    comes up within `turns` runs, also while others open and close."""
+    everything = [(r, n) for r in snap.repos for n in r.heads]
+    closed = sorted(((at, r.name, n) for r in snap.repos for n, at in r.closed.items()), reverse=True)
+    take = {(r.name, n) for r, n in everything}
+    if len(everything) + len(closed) > MAX_FULL:
+        closed = closed[:MAX_CLOSED]
+        take = {(r.name, n) for r, n in everything if n in r.queued}
+        rest = [(r, n) for r, n in everything if (r.name, n) not in take]
+        while snap.turns < 1024 and max(Counter(n % snap.turns for _, n in rest).values(), default=0) > IN_TURN:
+            snap.turns *= 2
+        take |= {(r.name, n) for r, n in rest if n % snap.turns == run % snap.turns}
+        newest = sorted((x for x in rest if (x[0].name, x[1]) not in take), key=lambda x: x[0].changed[x[1]], reverse=True)
+        take |= {(r.name, n) for r, n in newest[:max(0, MAX_FULL - len(closed) - len(take))]}
+    for r in snap.repos:
+        r.wanted = with_same_head(r, {n for name, n in take if name == r.name})
+        r.wanted_recent = [n for _, name, n in closed if name == r.name]
+    snap.waiting = len(everything) - sum(len(r.wanted) for r in snap.repos)
 
 
 class Reader:
@@ -537,7 +578,8 @@ class Reader:
                 contexts["nodes"] += commit["statusCheckRollup"]["contexts"]["nodes"]
                 contexts["pageInfo"] = commit["statusCheckRollup"]["contexts"]["pageInfo"]
 
-    def read(self, names: list[str]) -> Snapshot:
+    def read(self, names: list[str], pick: Callable[[Snapshot], None]) -> Snapshot:
+        """`pick` sets what is read in full, once the short lists are there."""
         snap, now = self.snap, self.now()
         data = self._query(
             f'query {{ {COST} '
@@ -558,6 +600,7 @@ class Reader:
                        f'k{i}: repository(owner: "{self.owner}", name: "{n}") {{ ...R }}' for i, n in enumerate(batch)) + " }",
                    use_repo, str)
         snap.repos = [found[n] for n in names if n in found]
+        pick(snap)
 
         def use(key: tuple[str, int, bool], node: dict[str, Any]) -> None:
             name, _, is_open = key

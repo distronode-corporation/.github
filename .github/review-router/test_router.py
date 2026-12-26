@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import inspect
 import io
 import json
 import os
@@ -402,6 +403,45 @@ class RealGit(unittest.TestCase):
         self.git("checkout", "-q", "topic")
         self.assertEqual(self.changed(self.merge(f_txt="".join(["base\n", *(f"line {i}\n" for i in range(12)), "topic\n", "base end\n"]))), ["f.txt"])
 
+    def test_a_conflict_counts_whatever_the_trees_say(self) -> None:
+        """git leaves one side of these in the tree it makes, which can be what the person chose."""
+        for name in ("old.py", "pic.bin"):
+            self.git("checkout", "-q", "main")
+            self.write(name, "\0start\n")
+            self.main = self.commit("file", "unrelated.txt", name)
+            self.git("checkout", "-q", "topic")
+            self.git("merge", "-q", self.main)
+            self.commit("theirs", name, "\0topic\n")
+        self.git("checkout", "-q", "main")
+        self.git("rm", "-q", "old.py")
+        self.main = self.commit("gone, and another picture", "pic.bin", "\0base\n")
+        self.git("checkout", "-q", "topic")
+        merged = self.merge(old_py="\0topic\n", pic_bin="\0topic\n")
+        parents = self.git("show", "-s", "--format=%P", merged).split()
+        made = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", "--name-only", *parents], cwd=self.work, capture_output=True, text=True)
+        self.assertEqual((made.returncode, made.stdout.split()[0]), (1, self.git("rev-parse", f"{merged}^{{tree}}")))
+        self.assertEqual(self.changed(merged), ["old.py", "pic.bin"])
+
+    def test_a_conflict_without_a_name_is_no_clear_answer(self) -> None:
+        merged, real = self.merge(), self.looks._git
+        for status, more in ((1, ""), (0, "a.py\0")):
+            def git(*args: str, ok: tuple[int, ...] = (0,)) -> str:
+                out = real(*args, ok=ok)
+                if "merge-tree" in args:
+                    self.looks.status = status
+                    return out + more
+                return out
+
+            with mock.patch.object(self.looks, "_git", git), self.assertRaisesRegex(merges.Unknown, "no clear answer"):
+                self.changed(merged) if status else self.looks.changed("app", merged)
+
+    def test_what_is_known_needs_no_git(self) -> None:
+        looks = merges.Merges("", {("app", HEAD): ["a.py"]}, seconds=0)
+        self.assertEqual(looks.changed("app", HEAD), ["a.py"])
+        with self.assertRaisesRegex(merges.Unknown, "no time left"):
+            looks.changed("app", OLD)
+        self.assertIsNone(looks.folder)
+
     def test_no_attribute_file_has_a_say(self) -> None:
         self.git("checkout", "-q", "main")
         self.main = self.commit("ours", ".gitattributes", "* merge=binary\n")
@@ -449,6 +489,19 @@ class Waiting(Case):
     def test_a_commit_status_does_not_say_which_app_set_it(self) -> None:
         self.assertIsNotNone(Scenario(checks=[Check("test", None, "ok", ago(5))]).decide().ask)
         self.check(Scenario(checks=[Check("test", None, "failed", ago(5))]), "pending", "Waits for CI: test did not pass")
+
+    def test_a_check_run_of_the_app_goes_before_a_commit_status(self) -> None:
+        def both(app: str, status: str, needs: int | None = 1) -> Scenario:
+            s = Scenario(checks=[Check("test", 1, app, ago(5)), Check("test", None, status, ago(1)), Check("test", 2, status, ago(1))])
+            s.facts["required"] = [("test", needs)]
+            return s
+
+        for status in ("failed", "running", "ok"):
+            self.assertIsNotNone(both("ok", status).decide().ask, status)
+            self.check(both("failed", status), "pending", "Waits for CI: test did not pass")
+            self.check(both("running", status), "pending", "Waits for CI: test not finished")
+        self.check(both("ok", "failed", None), "pending", "Waits for CI: test did not pass")  # no app is named
+        self.check(Scenario(checks=[Check("test", None, "failed", ago(5)), Check("test", 2, "ok", ago(1))]), "pending", "Waits for CI: test did not pass")
 
     def test_checks_that_are_not_ci(self) -> None:
         names = ["bot-review", "review-threads", "CodeRabbit", "cubic \u00b7 AI code reviewer"]
@@ -787,7 +840,8 @@ class Override(Case):
 
     def test_by_the_code_owner(self) -> None:
         self.check(self.review("Code-Owner"), "success", f"Override: {OVERRIDE} in a review by Code-Owner")
-        self.check(self.review(state="APPROVED", body=f"Fine by me.\r\n{OVERRIDE}\r\nThanks"), "success", "Override")
+        self.check(self.review(state="APPROVED", body=f"{OVERRIDE} \t\r\n\r\nFine by me.\r\nThanks"), "success", "Override")
+        self.check(self.review(body=f"\r\n \n\n{OVERRIDE}"), "success", "Override")
         self.assertEqual(self.review(in_queue=True).decide().state, "success")
 
     def test_by_anyone_else(self) -> None:
@@ -802,9 +856,13 @@ class Override(Case):
         for state in ("DISMISSED", "CHANGES_REQUESTED", "PENDING"):
             self.assertEqual(self.review(state=state).decide().state, "pending", state)
 
-    def test_a_line_of_its_own(self) -> None:
-        for body in (f"> {OVERRIDE}", f"no {OVERRIDE} here", f"{OVERRIDE}.", f"```\n{OVERRIDE}\n```", f"`{OVERRIDE}`", ""):
-            self.assertEqual(self.review(body=body).decide().state, "pending", body)
+    def test_only_the_first_line(self) -> None:
+        for body in (f"> {OVERRIDE}", f"no {OVERRIDE} here", f"{OVERRIDE}.", f"`{OVERRIDE}`", f"{OVERRIDE} x\n{OVERRIDE}", f"Fine by me.\n{OVERRIDE}",
+                     f" {OVERRIDE}", f"\n\t{OVERRIDE}", f"    {OVERRIDE}\n", f"\u00a0{OVERRIDE}", f"```\n{OVERRIDE}\n```", f"~~~\n{OVERRIDE}\n~~~", f"  ```\n{OVERRIDE}\n  ```",
+                     f"```\n{OVERRIDE}", f"<!--\n{OVERRIDE}\n-->", f"<pre>\n{OVERRIDE}\n</pre>", f"{OVERRIDE}-not", f"x{OVERRIDE}"):
+            d = self.review(body=body).decide()
+            self.assertEqual((d.state, d.log), ("pending", [f"{OVERRIDE} ignored: {OWNER} wrote it where it is not the first line of the review"]), body)
+        self.assertEqual(self.review(body="Fine by me.").decide().log, [])
 
     def test_before_the_base_branch_changed(self) -> None:
         self.assertIn("before the base branch changed", self.review(at=30, base_since=ago(20)).decide().log[0])
@@ -1015,8 +1073,8 @@ class Parsing(unittest.TestCase):
             for n, m in ((5, 60), (6, 200))]
         repo = snapshot.parse_repo(node, CODERABBIT_LISTS, NOW)
         self.assertEqual(repo.required, [("bot-review", None), ("test", 15368)])
-        self.assertEqual((repo.wanted, repo.wanted_recent, len(repo.old_cubic_runs)), ([1], [5], 2))
-        self.assertEqual(repo.heads, {1: "f" * 40})
+        self.assertEqual((repo.closed, len(repo.old_cubic_runs)), ({5: ago(60)}, 2))
+        self.assertEqual((repo.heads, repo.changed, repo.queued), ({1: "f" * 40}, {1: NOW}, set()))
 
 
 class IgnoredFiles(unittest.TestCase):
@@ -1142,6 +1200,10 @@ class Whole(unittest.TestCase):
         self.git = FakeGit()
         self.api = self.reads = FakeApi()
         self.lines: list[str] = []
+        self.run_number = 0
+        self.settings: dict[str, str] = {"OWNER": "org"}
+        self.names = ["app"]
+        self.api.add(".github")
         # District Android 253, before anything was asked: its head is green and unread.
         node = copy.deepcopy(PULLS["district-android-253"])
         node["comments"]["nodes"] = []
@@ -1156,11 +1218,15 @@ class Whole(unittest.TestCase):
     def go(self, *names: str, live: str = "app", token: str = "true", **env: str) -> list[dict[str, Any]]:
         names = names or ("app",)
         config = router.Config.from_env({"OWNER": "org", "REVIEW_ROUTER_LIVE": live, "REVIEW_ROUTER_ACCOUNT": ME, "HAS_TOKEN": token, **env}, list(names))
-        self.status, ops, self.summary = router.plan(self.api, config, list(names), self.lines.append, lambda: NOW, self.git)
+        self.status, ops, self.summary = router.plan(self.api, config, list(names), self.git, self.run_number, self.lines.append, lambda: NOW)
+        self.settings = {"OWNER": "org", "REVIEW_ROUTER_LIVE": live, "REVIEW_ROUTER_ACCOUNT": ME, "HAS_TOKEN": token, **env}
+        self.names = list(names)
         return json.loads(json.dumps(ops))
 
     def act(self, ops: list[dict[str, Any]]) -> int:
-        return router.act(self.api, self.reads, "org", ops, "https://example.test/run", self.lines.append)
+        merges = [["app", commit, files] for commit, files in self.git.answers.items() if files is not None]
+        return router.act(self.api, self.reads, {"env": self.settings, "repos": self.names, "ops": ops, "merges": merges},
+                          "https://example.test/run", self.lines.append, lambda: NOW)
 
     def test_log_only_by_default_and_without_a_token(self) -> None:
         for kw in ({"live": ""}, {"token": ""}, {"DRY_RUN": "true"}, {"live": "all", "token": "false"}):
@@ -1253,6 +1319,102 @@ class Whole(unittest.TestCase):
         self.node["comments"]["nodes"] = []
         self.act(ops)
         self.assertEqual(len(self.api.writes), 3)
+
+    def test_a_check_run_that_waits_without_a_time(self) -> None:
+        def waiting(count: int) -> dict[str, Any]:
+            return {"nodes": [{"checkRuns": {"nodes": count * [{**CR_DONE, "status": "QUEUED", "conclusion": None, "startedAt": None, "completedAt": None}]}}]}
+        head = next(c["commit"] for c in self.node["commits"]["nodes"] if c["commit"]["oid"] == self.head)
+        for app in ("cubic", "coderabbit"):
+            for known, now, writes in ((0, 1, 0), (1, 2, 0), (1, 1, 3), (1, 0, 3)):
+                head[app] = waiting(known)
+                ops = self.go()
+                self.assertTrue(ops[0]["ask"], (app, known))
+                head[app] = waiting(now)
+                self.api.writes.clear()
+                self.act(ops)
+                self.assertEqual(len(self.api.writes), writes, (app, known, now))
+            head[app] = {"nodes": []}
+
+    def states(self) -> list[tuple[str, str]]:
+        """The commit statuses that were written, in order."""
+        return [(path.split("/")[-1][:7], body["state"]) for _, path, body in self.api.writes if "/statuses/" in path]
+
+    def test_a_success_is_written_as_a_second_look_finds_it(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+        ops = self.go()
+        self.assertEqual(ops[0]["status"][0], "success")
+        self.assertEqual((self.act(ops), self.states()), (0, [(self.head[:7], "success")]))
+        self.assertFalse(any("no success written" in x for x in self.lines))
+        moved = {"__typename": "BaseRefChangedEvent", "createdAt": (NOW + timedelta(minutes=1)).isoformat()}
+        for change in ({"reviews": {"nodes": [self.override(OWNER, body="taken back")]}}, {"reviews": {"nodes": [self.override(OWNER, state="DISMISSED")]}},
+                       {"reviews": {"nodes": [self.override(OWNER, lastEditedAt=NOW.isoformat())]}},
+                       {"timelineItems": {"nodes": [*self.node["timelineItems"]["nodes"], moved]}}):
+            before = {k: self.node[k] for k in change}
+            self.node.update(change)
+            self.api.writes.clear()
+            self.assertEqual((self.act(ops), self.states()), (0, [(self.head[:7], "pending")]), change)
+            self.assertTrue(all("/statuses/" in path for _, path, _ in self.api.writes))  # and nobody is asked
+            self.assertIn("no success written: the second look did not find one", "\n".join(self.lines))
+            self.node.update(before)
+
+    def test_no_success_for_what_changed_or_is_gone(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+        ops = self.go()
+        self.api.add("app")  # merged or closed
+        self.assertEqual((self.act(ops), self.api.writes), (0, []))
+        self.api.add("app", 253)
+        self.node.update(self.another(253))  # a push
+        self.act(ops)
+        self.assertEqual(self.api.writes, [])
+        for fail in ("app253", "app"):
+            self.api.fail = fail
+            self.assertEqual((self.act(ops), self.api.writes), (1, []), fail)
+        with mock.patch.object(self.api, "graphql", side_effect=ApiError("POST /graphql: HTTP 502")):
+            self.assertEqual((self.act(ops), self.api.writes), (1, []))
+
+    def test_another_one_with_the_same_head_since_the_plan(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+        ops = self.go()
+        other = self.two_on_one_head()
+        other["reviews"] = {"nodes": []}
+        next(c["commit"] for c in other["commits"]["nodes"] if c["commit"]["oid"] == self.head)["coderabbit"] = {"nodes": []}
+        self.act(ops)
+        self.assertEqual(self.states(), [(self.head[:7], "pending")])
+        self.assertRegex(self.api.writes[0][2]["description"], "^#254, with the same commit: A second look was not sure")
+
+    def test_the_successes_come_last(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+        self.api.pulls[("app", 254)] = {**self.another(254), "reviews": {"nodes": []}}
+        self.api.add("app", 253, 254)
+        ops = self.go()
+        self.assertEqual([o["status"][0] for o in ops], ["success", "pending"])
+        self.reads, self.api = self.api, FakeApi()
+        self.act(ops)
+        self.assertEqual(self.states(), [(f"{254:040x}"[:7], "pending"), (self.head[:7], "success")])
+        self.assertEqual((self.api.queries, self.reads.writes), ([], []))  # one token writes, the other reads
+        asked = next(i for i, q in enumerate(self.reads.queries) if "state isDraft" in q)
+        self.assertIn('"cubic-config"', self.reads.queries[asked + 1])  # read again after the other writes
+
+    def test_a_merge_group_is_looked_at_again(self) -> None:
+        self.queued(7, 8)
+        self.api.add("app", 7, 8, queue=[self.entry(1, 7, "1" * 40, f"{7:040x}"), self.entry(2, 8, "2" * 40, f"{8:040x}")])
+        ops = [o for o in self.go() if o["kind"] == "group"]
+        self.act(ops)
+        self.act(ops[1:])
+        self.assertEqual(self.states(), [("1" * 7, "success"), ("2" * 7, "success"), ("2" * 7, "success")])
+        self.api.writes.clear()
+        self.api.pulls[("app", 7)]["reviews"]["nodes"][0]["state"] = "DISMISSED"
+        self.act(ops[1:])  # the one ahead of it counts
+        self.assertEqual(self.states(), [("2" * 7, "pending")])
+        self.api.writes.clear()
+        self.api.add("app", 7, 8)  # the queue was built anew
+        self.act(ops)
+        self.assertEqual(self.api.writes, [])
+
+    def test_a_new_version_of_our_text_check_on_the_second_look(self) -> None:
+        self.bump(self.PIN + "1" * 40, self.PIN + "2" * 40)
+        self.act(self.go("app", ".github"))
+        self.assertEqual(self.states(), [(self.head[:7], "success")])
 
     def test_the_last_look_is_with_the_reading_token(self) -> None:
         ops = self.go()
@@ -1596,7 +1758,15 @@ class Whole(unittest.TestCase):
         self.api.add("app", 143)
         self.api.compare = {merge["parents"]["nodes"][1]["oid"]: {"ahead_by": 0}}
         self.git.answers[merge["oid"]] = []
-        self.assertEqual((self.go()[0]["status"][0], self.git.closed), ("success", 1))
+        ops = self.go()
+        self.assertEqual((ops[0]["status"][0], self.git.closed), ("success", 1))
+        self.act(ops)  # what git said is handed over
+        self.assertEqual(self.states()[-1][1], "success")
+        with mock.patch.object(merges.subprocess, "run") as run:
+            answers, self.git.answers = self.git.answers, {}
+            self.act(ops)
+            self.assertEqual((self.states()[-1][1], run.called), ("pending", False))
+            self.git.answers = answers
         for failures, state in ((1, "success"), (2, "pending")):  # one more try, and no third
             self.git.failures = failures
             self.assertEqual(self.go()[0]["status"][0], state)
@@ -1610,17 +1780,97 @@ class Whole(unittest.TestCase):
         def page(more: bool, *numbers: int) -> dict[str, Any]:
             nodes = [{"number": n, "isDraft": False, "baseRefName": "main", "headRefOid": f"{n:040x}"} for n in numbers]
             return {"pageInfo": {"hasNextPage": more, "endCursor": "Y3Vyc29y"}, "nodes": nodes}
-        for n in (1, 2):
-            self.api.pulls[("app", n)] = {**copy.deepcopy(self.node), "number": n}
+        pages = snapshot.MAX_OPEN_PAGES
+        self.assertEqual(pages, 9)  # and the first: 1,000
+        for n in range(1, pages + 1):
+            self.api.pulls[("app", n)] = self.another(n)
+        numbers = [*range(1, pages + 1), 253]
         self.api.repos["app"]["open"]["pageInfo"]["hasNextPage"] = True
-        self.api.more = [page(True, 1), page(False, 2)]
-        self.assertEqual(([o["number"] for o in self.go()], self.status), ([1, 2, 253], 0))
+        self.api.more = [page(n < pages, n) for n in range(1, pages + 1)]
+        self.assertEqual(([o["number"] for o in self.go()], self.status), (numbers, 0))
         # More than the bound: the run is red, and every one that was read is decided.
-        self.api.add("app", 253)
-        self.api.repos["app"]["open"]["pageInfo"]["hasNextPage"] = True
-        self.api.more = [page(True, 1), page(True, 2)]
-        self.assertEqual(([o["number"] for o in self.go()], self.status), ([1, 2, 253], 1))
-        self.assertTrue(any("::error::app: more than 3 open pull requests" in x for x in self.lines))
+        self.api.more = [page(True, n) for n in range(1, pages + 1)]
+        self.assertEqual(([o["number"] for o in self.go()], self.status), (numbers, 1))
+        self.assertTrue(any("::error::app: more than 10 open pull requests" in x for x in self.lines))
+
+    def crowd(self, count: int, *names: str) -> None:
+        """`count` open pull requests in each repository; the higher the number, the longer
+        ago it changed."""
+        for name in names:
+            for n in range(1, count + 1):
+                self.api.pulls[(name, n)] = self.another(n)
+            self.api.add(name, *range(1, count + 1))
+            for x in self.api.repos[name]["open"]["nodes"]:
+                x["updatedAt"] = ago(x["number"]).isoformat()
+
+    def read_in(self, run: int, *names: str) -> set[tuple[str, int]]:
+        self.run_number = run
+        self.lines.clear()
+        self.api.queries.clear()
+        self.go(*names, live="")
+        self.assertEqual(self.status, 0)
+        return {(name, int(n)) for q in self.api.queries for name, n in re.findall(r'name: "([^"]+)"\) \{ pullRequest\(number: (\d+)\)', q)}
+
+    def test_up_to_the_limit_every_one_is_read(self) -> None:
+        self.assertEqual(snapshot.MAX_FULL, 60)
+        self.crowd(30, "app", "lib")
+        for run in (0, 1):
+            self.assertEqual(len(self.read_in(run, "app", "lib")), 60)
+            self.assertFalse(any("wait for a later run" in x for x in self.lines))
+
+    def test_more_than_one_run_reads(self) -> None:
+        self.crowd(150, "app", "lib")
+        seen: set[tuple[str, int]] = set()
+        for run in range(1000, 1016):
+            found = self.read_in(run, "app", "lib")
+            self.assertEqual(len(found), 60)
+            self.assertLessEqual({(name, n) for name in ("app", "lib") for n in range(1, 20)}, found)  # changed last
+            self.assertIn("240 open pull requests wait for a later run, at most 16 from now; they keep the status they have", self.lines)
+            seen |= found
+        self.assertEqual(len(seen), 300)  # each had its turn
+
+    def test_the_queue_and_the_same_head_are_always_read(self) -> None:
+        self.crowd(100, "app")
+        self.api.repos["app"]["mergeQueue"]["entries"]["nodes"] = [
+            self.entry(1, 97, "1" * 40, f"{97:040x}"), {"position": 2, "headCommit": None, "pullRequest": {"number": 99, "headRefOid": f"{99:040x}"}}]
+        for n in (1, 98):  # 98 has the head of one that is read
+            self.api.pulls[("app", n)]["headRefOid"] = self.api.repos["app"]["open"]["nodes"][n - 1]["headRefOid"] = "9" * 40
+        for run in range(8):
+            self.assertLessEqual({("app", n) for n in (1, 97, 98, 99)}, self.read_in(run))
+
+    def test_one_that_waits_gets_no_status_and_no_request(self) -> None:
+        self.crowd(100, "app")
+        ops = self.go()
+        self.assertEqual((len(ops), self.status), (60, 0))
+        self.assertNotIn("could not be read", "\n".join(self.lines))
+
+    def test_closed_ones_leave_room_for_open_ones(self) -> None:
+        self.crowd(50, "app")
+        self.api.repos["app"]["closed"]["nodes"] = [{"number": n, "updatedAt": ago(n - 200).isoformat(), "commits": {"nodes": []}} for n in range(201, 241)]
+        for n in range(201, 241):
+            self.api.pulls[("app", n)] = self.another(n)
+        self.assertEqual(self.read_in(3), {("app", n) for n in [*range(1, 51), *range(201, 211)]})
+        closed = self.api.repos["app"]["closed"]
+        self.crowd(80, "app")
+        self.api.repos["app"]["closed"] = closed
+        self.assertEqual(len(self.read_in(3)), 60)  # both kinds together
+
+    def test_a_turn_comes_whatever_opens_meanwhile(self) -> None:
+        def turn(count: int, run: int) -> tuple[set[int], int]:
+            r = snapshot.Repo("app", "main", [], [], ignored.Rules([]), heads={n: f"{n:040x}" for n in range(1, count + 1)},
+                              changed={n: ago(n) for n in range(1, count + 1)})
+            snap = snapshot.Snapshot([r])
+            snapshot.choose(snap, run)
+            return set(r.wanted), snap.turns
+        for first in range(70, 100):
+            seen: set[int] = set()
+            most = 1
+            for i in range(32):
+                found, turns = turn(first + 15 * i, 7 * first + i)
+                seen, most = seen | found, max(most, turns)
+            self.assertLessEqual(most, 32)
+            self.assertLessEqual(set(range(1, first + 1)), seen)
+        self.assertEqual(len(turn(1000, 5)[0]), 60)
 
     def test_more_comments_than_are_read(self) -> None:
         self.node["comments"]["pageInfo"] = {"hasPreviousPage": True, "startCursor": "Y3Vyc29y"}
@@ -1711,6 +1961,22 @@ class Whole(unittest.TestCase):
     def test_a_plan_that_is_not_ours(self) -> None:
         with self.assertRaises(ValueError):
             self.act([{"repo": "../x", "number": 1, "head": "1" * 40}])
+
+    def test_the_plan_hands_over_settings_and_merges(self) -> None:
+        self.git.known[("app", HEAD)] = ["a.py"]
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(router, "Http", lambda token: self.api), mock.patch.object(router, "Merges", lambda home: self.git), \
+                mock.patch.object(router, "load_repos", lambda: ["app"]), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(router, "choose", side_effect=snapshot.choose) as choose, \
+                mock.patch.dict(os.environ, {"GH_TOKEN": "a-token", "OWNER": "org", "REVIEW_ROUTER_ACCOUNT": ME, "REVIEW_ROUTER_LARGE_LINES": "7", "GITHUB_RUN_NUMBER": "41"}, clear=True):
+            self.assertEqual(router.main(["router.py", "plan", os.path.join(folder, "plan.json")]), 0)
+            with open(os.path.join(folder, "plan.json"), encoding="utf-8") as f:
+                text = f.read()
+        made = json.loads(text)
+        self.assertEqual((made["merges"], made["repos"], choose.call_args.args[1]), ([["app", HEAD, ["a.py"]]], ["app"], 41))
+        self.assertEqual({k: v for k, v in made["env"].items() if v}, {"OWNER": "org", "REVIEW_ROUTER_ACCOUNT": ME, "REVIEW_ROUTER_LARGE_LINES": "7"})
+        self.assertNotIn("a-token", text)
+        # Every setting that a decision reads is among them.
+        self.assertEqual(set(re.findall(r'"([A-Z][A-Z_]+)"', inspect.getsource(router.Config.from_env))), set(router.SETTINGS))
 
     def test_the_command(self) -> None:
         def http(token: str) -> Any:
