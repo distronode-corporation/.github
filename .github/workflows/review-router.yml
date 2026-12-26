@@ -1,0 +1,80 @@
+name: Review router
+
+# The mode, for the list of runs. A run named live writes only in the repositories that
+# REVIEW_ROUTER_LIVE names, and only when the write token is there.
+run-name: >-
+  Review router:
+  ${{ (github.event_name == 'schedule' ||
+  (github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry_run) == 'false')) &&
+  vars.REVIEW_ROUTER_LIVE != '' && 'live' || 'log only' }}
+
+# Every 5 minutes: gets one AI review bot, and only one, to read the latest code of each
+# open pull request, moves on to the next bot when one is out of reviews, and reports the
+# result as the commit status `bot-review`. The code and the rules are in
+# `.github/review-router/` (README.md there). No repository needs a caller: one run covers
+# the repositories in `.github/review-router/repos.txt`.
+#
+# LOG ONLY until two things exist: the repository variable REVIEW_ROUTER_LIVE (`all`, or a
+# comma-separated list of repositories) and the Actions secret REVIEW_ROUTER_TOKEN. Without
+# either, a run says what it would do and changes nothing.
+#
+# Its only writes: a comment that asks a bot for a review, one comment of its own per pull
+# request, and the commit status `bot-review`. It never approves, merges, pushes, labels,
+# checks out or runs anything from a pull request.
+#
+# Two tokens. `plan` reads (public data only) with this job's own token, which can write
+# nothing. `act` carries out the plan with REVIEW_ROUTER_TOKEN; no other step gets it.
+on:
+  schedule:
+    - cron: '*/5 * * * *' # every 5 minutes; GitHub may start a scheduled run late
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log the intended actions and change nothing
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One pass at a time, so no pull request is ever asked about twice at once.
+concurrency:
+  group: review-router
+  cancel-in-progress: false
+
+jobs:
+  route:
+    name: route
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read # check out the router's code
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/review-router
+
+      - name: Self-test
+        run: python3 -I -B -m unittest discover -s .github/review-router -t .github/review-router
+
+      - name: Plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          DRY_RUN: ${{ github.event_name != 'schedule' && format('{0}', inputs.dry_run) != 'false' }}
+          # Whether there is a token, never the token.
+          HAS_TOKEN: ${{ secrets.REVIEW_ROUTER_TOKEN != '' }}
+          REVIEW_ROUTER_LIVE: ${{ vars.REVIEW_ROUTER_LIVE }}
+          REVIEW_ROUTER_BOTS: ${{ vars.REVIEW_ROUTER_BOTS }}
+          REVIEW_ROUTER_QUIET_MINUTES: ${{ vars.REVIEW_ROUTER_QUIET_MINUTES }}
+          REVIEW_ROUTER_ACCOUNT: ${{ vars.REVIEW_ROUTER_ACCOUNT || 'distronode-com' }}
+        run: python3 -I -B .github/review-router/router.py plan "$RUNNER_TEMP/plan.json"
+
+      # Also after a plan that failed for one repository: the others' part still counts.
+      - name: Act
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.REVIEW_ROUTER_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 -I -B .github/review-router/router.py act "$RUNNER_TEMP/plan.json"
