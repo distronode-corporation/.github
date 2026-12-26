@@ -220,9 +220,10 @@ class Pass:
     def _origins(self, pr: PullRequest) -> list[Origin]:
         data = self._ask(ORIGINS, owner=self.config.owner, name=pr.repo, number=pr.number)
 
-        def history(sha: str) -> list[dict[str, Any]]:
+        def history(sha: str, page: int) -> list[dict[str, Any]]:
             self.compares += 1
-            return self.api.get(f"/repos/{self.config.owner}/{pr.repo}/commits/{sha}/statuses?per_page=100") or []
+            path = f"/repos/{self.config.owner}/{pr.repo}/commits/{sha}/statuses?per_page=100&page={page}"
+            return self.api.get(path) or []
         return parse_origins(data["repository"]["pullRequest"], pr.head, self.config.account, history)
 
     def _editors(self, review: Review) -> list[str] | None:
@@ -355,6 +356,8 @@ class Pass:
         missing: list[str] = []
         for e in sorted(repo.queue, key=lambda e: e.position):
             pr, d, _ = self.decided.get((repo.name, e.number), (None, None, None))
+            if repo.incomplete_from is not None and e.position >= repo.incomplete_from and not missing:
+                missing.append("an unread queue entry")
             if not (pr and d and pr.head == e.pr_head and d.state == "success"):
                 missing.append(f"#{e.number}")
             state, why = ("pending", f"No bot review yet of {', '.join(missing)}") if missing else (
@@ -513,7 +516,11 @@ def _again(read: Api, config: Config, op: dict[str, Any], git: Merges, out: Call
             last = max((e.position for e in r.queue if group and r.name == repo and e.commit == head), default=None)
             r.queue = [e for e in r.queue if last is not None and e.position <= last]
             if r.name == repo:
-                r.wanted = with_same_head(r, {e.number for e in r.queue} if group else {number})
+                if group:
+                    r.wanted = with_same_head(r, {e.number for e in r.queue})
+                else:
+                    # The PR selected to publish a shared status may have closed or moved.
+                    r.wanted = [n for n, sha in r.heads.items() if sha == head]
 
     def say(line: str) -> None:
         out(line if line.startswith("::") else f"    second look: {line.strip()}")
@@ -529,7 +536,7 @@ def _again(read: Api, config: Config, op: dict[str, Any], git: Merges, out: Call
         out(f"::error::{plain(error)}")
     ops = [x if group or x["number"] == number else {**x, "comment": None} for x in p.plan if x["head"] == head]
     found = next((r for r in snap.repos if r.name == repo), None)
-    if found is None or (not group and not ops and found.heads.get(number) == head and (repo, number) not in p.decided):
+    if found is None or (not group and not ops and any((repo, n) not in p.decided for n in found.wanted)):
         ops = unsure
     if not any(x["status"] and x["status"][0] == "success" for x in ops):
         out(f"{repo}#{number} {head[:7]}: no success written: the second look did not find one to write")

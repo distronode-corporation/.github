@@ -49,7 +49,9 @@ What the bots find does not change the status: the open threads are `review-thre
   decided again by the same code. A success is written only when this second look gives it
   for the same commit. If not, the commit gets what the second look says, and `pending` when
   it cannot be read again. It asks no bot, and uses what git said about merges in the first
-  look. After 2 minutes of second looks the rest waits for the next run.
+  look. Reading and writing are separate calls: seconds apart as a rule, and more for a pull
+  request with many pages to read. After 2 minutes no further second look starts, and the
+  rest waits for the next run.
 - **Large pull requests** are Codex's alone: more than 1,000 changed lines (added and
   removed), without lock files and generated files, which is what CodeRabbit's list of
   ignored files is. If the files are too many to read, every line counts. CodeRabbit and
@@ -85,7 +87,8 @@ What the bots find does not change the status: the open threads are `review-thre
   another pull request that had a `bot-review` success when it was merged, or a merge that
   adds nothing. The success has to be from the router's account and to name that pull
   request and its base branch. When the status changed after the merge, the commit's
-  history says what it was. Any other commit gets the whole release a normal review.
+  history says what it was, as far as its latest 1,000 statuses go back. Any other commit,
+  or one without that proof, gets the whole release a normal review.
 - A new version of the organization's own text check: one line in one file, the same `uses:`
   line with another full commit id, which is on this repository's default branch and ahead
   of the old one. If that cannot be checked, the pull request is reviewed.
@@ -156,7 +159,8 @@ No verdict is ever taken from the marker.
   its status and gets no request. Closed ones that changed in the last 2 hours are read
   too, for what the bots said there: at most 10 when there are more than 60 in all.
 - 1,000 open pull requests of a repository are listed, the last changed first. More than
-  that fails the run, after its writes, and the ones left out get no status.
+  that fails the run, after its writes. The ones left out are not looked at: they keep the
+  status they have, or get the one of a listed pull request with the same head.
 
 A replay of the real pull requests since 7 December 2026 gives about 9 Codex reviews a day
 with all three bots in use, and about 22 (52 on the worst day) while cubic is out of lines

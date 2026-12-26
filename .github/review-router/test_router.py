@@ -1082,7 +1082,7 @@ class Parsing(unittest.TestCase):
 
     def origins(self, node: dict[str, Any], history: list[dict[str, Any]] | None = None) -> list[int]:
         """The pull requests that count, of all commits. Fails when the history is asked for without need."""
-        def asked(sha: str) -> list[dict[str, Any]]:
+        def asked(sha: str, page: int) -> list[dict[str, Any]]:
             self.assertIsNotNone(history, sha)
             return history or []
         return [n for o in snapshot.parse_origins(node, node["headRefOid"], ME, asked) for n in o.reviewed_in]
@@ -1090,7 +1090,7 @@ class Parsing(unittest.TestCase):
     def test_where_a_releases_commits_came_from(self) -> None:
         for name in ("district-core-swift-149", "worldinmotion-396"):  # merged before there was a bot-review
             node = RELEASES[name]
-            self.assertEqual(len(snapshot.parse_origins(node, node["headRefOid"], ME, lambda sha: [])), node["commits"]["totalCount"])
+            self.assertEqual(len(snapshot.parse_origins(node, node["headRefOid"], ME, lambda sha, page: [])), node["commits"]["totalCount"])
             self.assertEqual(self.origins(node), [])
         node = copy.deepcopy(RELEASES["worldinmotion-396"])
         for c in node["commits"]["nodes"]:
@@ -1098,7 +1098,7 @@ class Parsing(unittest.TestCase):
                 passed_before_the_merge(p)
         # Eleven of its fifteen commits were never on a pull request of their own.
         self.assertEqual(self.origins(node), [397, 399, 400, 402])
-        self.assertEqual(snapshot.parse_origins(node, OLD, ME, lambda sha: []), [])
+        self.assertEqual(snapshot.parse_origins(node, OLD, ME, lambda sha, page: []), [])
 
         def last(of: dict[str, Any]) -> dict[str, Any]:
             return of["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]
@@ -1262,7 +1262,7 @@ class FakeApi:
         return out
 
     def get(self, path: str) -> Any:
-        if found := re.fullmatch(r"/repos/org/app/commits/(\w{40})/statuses\?per_page=100", path):
+        if found := re.fullmatch(r"/repos/org/app/commits/(\w{40})/statuses\?per_page=100&page=1", path):
             return self.history.get(found[1])
         if (exact := path.split("/compare/")[-1].split("?")[0]) in self.compared:
             return self.compared[exact]
@@ -1576,6 +1576,32 @@ class Whole(unittest.TestCase):
         self.assertEqual(self.states(), [(self.head[:7], "pending")])
         self.assertRegex(self.api.writes[0][2]["description"], "^#254, with the same commit: A second look was not sure")
 
+    def test_recheck_follows_the_commit_when_the_first_pr_closes(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+        other = self.two_on_one_head()
+        ops = self.go()
+        self.api.add("app", 254)
+        other["reviews"] = {"nodes": []}
+        for item in other["commits"]["nodes"]:
+            item["commit"]["coderabbit"] = {"nodes": []}
+        self.act(ops)
+        self.assertEqual(self.states(), [(self.head[:7], "pending")])
+        self.api.writes.clear()
+        self.api.fail = "app254"  # the one that is left cannot be read
+        self.assertEqual(self.act(ops), 1)
+        self.assertEqual([body["description"] for _, _, body in self.api.writes], ["Could not be read again: the next run decides"])
+
+    def test_an_unbuilt_predecessor_holds_the_group(self) -> None:
+        self.queued(8, more=(7,))
+        earlier = {**self.entry(1, 7, "1" * 40), "headCommit": None}
+        built = self.entry(2, 8, "2" * 40, f"{8:040x}")
+        last = {"position": 3, "headCommit": None, "pullRequest": None}
+        for queue in ([earlier, built], [earlier, built, last], [last, built, earlier]):
+            self.api.add("app", 7, 8, queue=queue)
+            self.assertEqual(self.groups(), [(8, "pending", "No bot review yet of an unread queue entry")])
+        self.api.add("app", 7, 8, queue=[built, last])  # one behind it holds nothing back
+        self.assertEqual(self.groups()[0][1], "success")
+
     def test_the_second_look_writes_no_comment_twice(self) -> None:
         self.node["reviews"] = {"nodes": [self.override(OWNER)]}
         self.node["comments"]["nodes"] = [comment_node(6, ME, "<!-- review-router:v1 {} -->\nold", NOW)]
@@ -1722,6 +1748,21 @@ class Whole(unittest.TestCase):
         self.assertEqual(self.go()[0]["status"][0], "success")
         self.assertIn("1 REST requests", self.lines[-1])
         self.assertIn("points", self.lines[-1])
+
+    def test_release_evidence_on_the_next_status_page(self) -> None:
+        commits = self.release()
+        for item in commits:
+            passed_before_the_merge(item["commit"]["associatedPullRequests"]["nodes"][0])
+        origin = commits[-1]["commit"]["associatedPullRequests"]["nodes"][0]
+        origin["commits"]["nodes"][0]["commit"]["status"]["context"].update(createdAt="2026-12-21T10:00:00Z")
+        good = {"id": 1, "context": "bot-review", "state": "success", "created_at": BEFORE_MERGE,
+                "creator": {"login": ME}, "target_url": f"https://example.test/run#{origin['number']}@main"}
+        with mock.patch.object(self.api, "get", side_effect=[[{"context": "build"}] * 100, [good]]) as get:
+            self.assertEqual(self.go()[0]["status"][0], "success")
+            self.assertIn("page=2", get.call_args.args[0])
+        with mock.patch.object(self.api, "get", side_effect=[[good] + [{"context": "build"}] * 99]) as get:
+            self.assertEqual(self.go()[0]["status"][0], "success")  # found: no further page
+            self.assertEqual(get.call_count, 1)
 
     def test_a_dependabot_branch_with_a_merge_of_its_own_code(self) -> None:
         node = copy.deepcopy(PULLS["district-core-swift-143"])

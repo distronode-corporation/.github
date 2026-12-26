@@ -287,6 +287,7 @@ class Repo:
     recent: list[PullRequest] = field(default_factory=list)
     old_cubic_runs: list[Run] = field(default_factory=list)
     queue: list[QueueEntry] = field(default_factory=list)
+    incomplete_from: int | None = None  # the first place in the queue that has no commit yet, or cannot be read
     heads: dict[int, str] = field(default_factory=dict)  # of every open pull request it decides on
     changed: dict[int, datetime] = field(default_factory=dict)  # and when each last changed
     queued: set[int] = field(default_factory=set)
@@ -431,7 +432,7 @@ def stamp(prs: Iterable[tuple[int, str]]) -> str:
     return ",".join(f"{number}@{quote(base)}" for number, base in sorted(prs))
 
 
-def parse_origins(node: dict[str, Any], head: str, account: str, history: Callable[[str], list[dict[str, Any]]]) -> list[Origin]:
+def parse_origins(node: dict[str, Any], head: str, account: str, history: Callable[[str, int], list[dict[str, Any]]]) -> list[Origin]:
     """Empty when there are too many commits to read at once, or the head has moved. What
     counts is the `bot-review` that was there at the merge: `account`, the router's, set it,
     for this pull request into this base branch. `history` lists a commit's statuses."""
@@ -448,8 +449,15 @@ def parse_origins(node: dict[str, Any], head: str, account: str, history: Callab
             mark = next(((x["commit"].get("status") or {}).get("context") or {} for x in _nodes(p.get("commits")) if x["commit"]["oid"] == sha), {})
             at = when(mark.get("createdAt"))
             if at and at > merged:  # replaced since, for another pull request
-                old = [(t, h["id"], h) for h in history(sha) if h.get("context") == "bot-review" and (t := when(h.get("created_at"))) and t <= merged]
-                at, _, h = max(old, key=lambda x: x[:2], default=(None, 0, {}))
+                # GitHub lists statuses newest first across all contexts.
+                at, h = None, {}
+                for page in range(1, MAX_PAGES + 1):
+                    rows = history(sha, page)
+                    old = [(t, row["id"], row) for row in rows if row.get("context") == CONTEXT
+                           and (t := when(row.get("created_at"))) and t <= merged]
+                    at, _, h = max(old, key=lambda x: x[:2], default=(None, 0, {}))
+                    if at or len(rows) < 100:
+                        break
                 mark = {"state": (h.get("state") or "").upper(), "creator": h.get("creator"), "targetUrl": h.get("target_url")}
             names = (mark.get("targetUrl") or "").partition("#")[2].split(",")
             if at and mark.get("state") == "SUCCESS" and (mark.get("creator") or {}).get("login") == account and stamp([(p["number"], p["baseRefName"])]) in names:
@@ -478,7 +486,9 @@ def parse_repo(node: dict[str, Any], central_coderabbit: str, now: datetime) -> 
         pr, commit = e.get("pullRequest"), e.get("headCommit")
         repo.queued |= {pr["number"]} if pr else set()
         if not pr or not commit:
-            continue  # its merge group is not built yet
+            place = e.get("position") or 0
+            repo.incomplete_from = place if repo.incomplete_from is None else min(place, repo.incomplete_from)
+            continue
         mark = (commit.get("status") or {}).get("context")
         repo.queue.append(QueueEntry(e.get("position") or 0, pr["number"], pr["headRefOid"], commit["oid"], (mark["state"].lower(), mark.get("description") or "") if mark else None))
     return repo
