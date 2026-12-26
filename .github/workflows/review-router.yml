@@ -15,15 +15,17 @@ run-name: >-
 # the repositories in `.github/review-router/repos.txt`.
 #
 # LOG ONLY until two things exist: the repository variable REVIEW_ROUTER_LIVE (`all`, or a
-# comma-separated list of repositories) and the Actions secret REVIEW_ROUTER_TOKEN. Without
-# either, a run says what it would do and changes nothing.
+# comma-separated list of repositories) and the secret REVIEW_ROUTER_TOKEN of the
+# environment `review-router`. Without either, a run says what it would do and changes
+# nothing. That environment belongs to `main`: a run of another branch does not start.
 #
 # Its only writes: a comment that asks a bot for a review, one comment of its own per pull
 # request, and the commit status `bot-review`. It never approves, merges, pushes, labels,
 # checks out or runs anything from a pull request.
 #
 # Two tokens. `plan` reads (public data only) with this job's own token, which can write
-# nothing. `act` carries out the plan with REVIEW_ROUTER_TOKEN; no other step gets it.
+# nothing. `act` carries out the plan with REVIEW_ROUTER_TOKEN; no other step gets it. It
+# looks once more before each request, with the job's own token.
 on:
   schedule:
     - cron: '*/5 * * * *' # every 5 minutes; GitHub may start a scheduled run late
@@ -44,17 +46,25 @@ concurrency:
 jobs:
   route:
     name: route
-    # Not in a fork of this repository: it has neither the token nor the pull requests.
+    # Not in a copy of this repository: it has neither the token nor the pull requests.
     if: github.repository_owner == 'distronode-corporation'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # Where the write token is. No deployment record for each run.
+    environment:
+      name: review-router
+      deployment: false
     permissions:
       contents: read # check out the router's code
-    env:
+    steps:
       # Whether there is a token, never the token. Without one the `Act` step is skipped,
       # which is how a run that could not write is told from one that did.
-      HAS_TOKEN: ${{ secrets.REVIEW_ROUTER_TOKEN != '' }}
-    steps:
+      - name: Token
+        id: token
+        env:
+          HAS_TOKEN: ${{ secrets.REVIEW_ROUTER_TOKEN != '' }}
+        run: echo "there=$HAS_TOKEN" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -66,6 +76,7 @@ jobs:
       - name: Plan
         env:
           GH_TOKEN: ${{ github.token }}
+          HAS_TOKEN: ${{ steps.token.outputs.there }}
           OWNER: ${{ github.repository_owner }}
           DRY_RUN: ${{ github.event_name != 'schedule' && format('{0}', inputs.dry_run) != 'false' }}
           REVIEW_ROUTER_LIVE: ${{ vars.REVIEW_ROUTER_LIVE }}
@@ -79,9 +90,10 @@ jobs:
       # Also after a plan that failed for one repository: the others' part still counts.
       # Also with nothing to write: it checks when the token ends.
       - name: Act
-        if: ${{ !cancelled() && env.HAS_TOKEN == 'true' }}
+        if: ${{ !cancelled() && steps.token.outputs.there == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.REVIEW_ROUTER_TOKEN }}
+          READ_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 -I -B .github/review-router/router.py act "$RUNNER_TEMP/plan.json"

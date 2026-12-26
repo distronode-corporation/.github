@@ -6,7 +6,8 @@
 
 Called every few minutes by `.github/workflows/review-router.yml`. The two halves are two
 steps because they hold two tokens: `plan` reads public data with the job's own token, and
-only `act` ever sees the token that can write (GH_TOKEN; empty: nothing is written).
+only `act` ever sees the token that can write (GH_TOKEN; empty: nothing is written). For
+its last look before a request `act` reads with the job's token too (READ_TOKEN).
 
     REVIEW_ROUTER_LIVE            repositories it may act on, comma-separated, or `all`.
                                   Empty, the default: it logs what it would do.
@@ -15,7 +16,7 @@ only `act` ever sees the token that can write (GH_TOKEN; empty: nothing is writt
     REVIEW_ROUTER_ACCOUNT         the login the requests are posted from
     DRY_RUN                       `true`: this run acts on nothing, whatever the above says
 
-It never approves, merges, pushes, resolves a thread or touches a label. Its only writes
+It never approves, merges, pushes, labels or resolves a thread. Its only writes
 are the ones in act(): a commit status, a request to a bot, and one comment per pull
 request that it keeps up to date.
 
@@ -29,7 +30,6 @@ import json
 import os
 import re
 import sys
-from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
@@ -41,9 +41,11 @@ import bots
 from bots import BOTS, View
 from decide import Decision, Facts, clock, decide
 from github import Api, ApiError, Http
-from snapshot import CONTEXT, ORIGINS, Origin, PullRequest, Reader, Repo, Snapshot, parse_comments, parse_origins, plain
+from merges import Merges, Unknown
+from snapshot import (CODERABBIT, COMMENT_FIELDS, CONTEXT, CUBIC, EDITORS, ORIGINS, RUN_FIELDS, Origin, PullRequest, Reader, Repo, Review,
+                      Snapshot, parse_comments, parse_origins, parse_runs, plain, when)
 
-# Requests per pass; the rest wait for the next one.
+# Requests per pass, in the live repositories; the rest wait for the next one.
 MAX_ASKS = 6
 # The write token's end: an error, so the run is red, while there is still a week to renew it.
 EXPIRY_WARNING, EXPIRY_ERROR = timedelta(days=14), timedelta(days=7)
@@ -117,10 +119,10 @@ class Own:
 def own_comment(pr: PullRequest, account: str, out: Callable[[str], None]) -> Own | None:
     """The router's comment on a pull request, with the requests it says it made.
 
-    People and other tools post from the same account, so the login proves nothing, and
-    neither does the marker. A request listed there is believed only when the request
-    itself is on the pull request: same comment, same account, same bot. Nothing else in
-    the marker is read, and no verdict is ever taken from it."""
+    People and other tools post from the same account, so the comment is a record and not
+    evidence. A request listed there counts when the request itself is on the pull request:
+    same comment, same account, same bot. Nothing else in the marker is read, and no
+    verdict is ever taken from it."""
     for c in pr.comments:
         m = MARKER.search(c.body)
         if not m or c.bot or c.author != account or c.editor not in ("", account):
@@ -138,7 +140,7 @@ def own_comment(pr: PullRequest, account: str, out: Callable[[str], None]) -> Ow
             if request and BOTS[claim["bot"]].asked_in(request.body) and SHA.fullmatch(str(claim.get("head"))):
                 own.asked.append({"bot": claim["bot"], "id": claim["id"], "head": claim["head"]})
             else:
-                out(f"{pr.where}: the router's comment claims a request to {claim['bot']} that is not there; ignored")
+                out(f"{pr.where}: the router's comment lists a request to {claim['bot']} that is not there; ignored")
         return own
     return None
 
@@ -157,34 +159,12 @@ def own_body(pr: PullRequest, d: Decision, asked: list[dict[str, Any]], views: d
 # --- one pass -----------------------------------------------------------------------------
 
 
-def _lines(files: list[dict[str, Any]]) -> dict[str, tuple[Any, Counter[str]]] | None:
-    """Each changed file with its added and removed lines, without their positions and
-    surroundings, which a merge from the base branch moves. A file GitHub shows no lines of
-    (binary, or too large) counts as one line, its content. None: too many files to tell."""
-    if len(files) >= 300:
-        return None
-    out: dict[str, tuple[Any, Counter[str]]] = {}
-    for f in files:
-        lines = [x for x in f["patch"].split("\n") if x[:1] in ("+", "-")] if f.get("patch") else [f"content {f.get('sha')}"]
-        out[f["filename"]] = ((f.get("status"), f.get("previous_filename")), Counter(lines))
-    return out
-
-
-def nothing_new(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> bool:
-    """Whether the change after a merge holds no line it did not hold before. It may hold
-    fewer: a changelog heading, say, that the base branch has by now."""
-    old, new = _lines(before), _lines(after)
-    return old is not None and new is not None and all(
-        name in old and old[name][0] == kind and lines <= old[name][1] for name, (kind, lines) in new.items())
-
-
 PIN = re.compile(r"( *(?:- )?uses: distronode-corporation/\.github/\.github/workflows/public-hygiene\.yml@)([0-9a-f]{40})(?: +#[ \w.+-]*)?")
 
 
 def bump(files: list[dict[str, Any]]) -> tuple[str, str] | None:
     """The old and the new commit, if the whole change is one `uses:` line of the text check
-    with another commit in it. Read from the lines themselves: a title or a branch name says
-    nothing about what is in a pull request."""
+    with another commit in it. Read from the changed lines themselves."""
     if len(files) != 1 or files[0].get("status") != "modified" or files[0].get("previous_filename"):
         return None
     lines = [x for x in (files[0].get("patch") or "").split("\n") if x[:1] in ("+", "-")]
@@ -195,11 +175,11 @@ def bump(files: list[dict[str, Any]]) -> tuple[str, str] | None:
 
 
 class Pass:
-    def __init__(self, api: Api, config: Config, snap: Snapshot, now: datetime, out: Callable[[str], None] = print) -> None:
-        self.api, self.config, self.snap, self.now, self.out = api, config, snap, now, out
+    def __init__(self, api: Api, config: Config, snap: Snapshot, now: datetime, git: Merges, out: Callable[[str], None] = print) -> None:
+        self.api, self.config, self.snap, self.now, self.git, self.out = api, config, snap, now, git, out
         self.plan: list[dict[str, Any]] = []
         self.rows: list[tuple[str, str, str]] = []
-        self.verdicts: dict[tuple[str, int, str], str] = {}
+        self.decided: dict[tuple[str, int], tuple[PullRequest, Decision, dict[str, Any] | None]] = {}
         self.asks = 0
         self.compares = 0
         self.compared: dict[str, dict[str, Any]] = {}
@@ -212,8 +192,7 @@ class Pass:
         return self.compared[path]
 
     def _only_a_bump(self, pr: PullRequest) -> bool:
-        """Whether the pin moves forward along this repository's own default branch. That
-        the commit exists proves nothing: GitHub also serves a fork's commits here."""
+        """Whether the pin moves forward along this repository's own default branch."""
         home = next((r.default_branch for r in self.snap.repos if r.name == ".github"), "")
         try:
             pins = bump(self._compare(pr.repo, pr.base, pr.head, 100).get("files") or [])
@@ -224,18 +203,34 @@ class Pass:
             self.out(f"{pr.where}: the new version could not be checked ({plain(str(e))}), so it is reviewed")
             return False
 
-    def _origins(self, pr: PullRequest) -> list[Origin]:
-        data = self.api.graphql(ORIGINS, {"owner": self.config.owner, "name": pr.repo, "number": pr.number})
+    def _ask(self, query: str, **variables: Any) -> dict[str, Any]:
+        data = self.api.graphql(query, variables)
         self.snap.requests += 1
         self.snap.cost += (data.get("rateLimit") or {}).get("cost") or 0
-        return parse_origins(data["repository"]["pullRequest"], pr.head)
+        return data
+
+    def _origins(self, pr: PullRequest) -> list[Origin]:
+        data = self._ask(ORIGINS, owner=self.config.owner, name=pr.repo, number=pr.number)
+        return parse_origins(data["repository"]["pullRequest"], pr.head, self.config.account)
+
+    def _editors(self, review: Review) -> list[str] | None:
+        edits = (self._ask(EDITORS, id=review.id).get("node") or {}).get("userContentEdits") or {}
+        nodes = edits.get("nodes") or []
+        return [((n or {}).get("editor") or {}).get("login") or "" for n in nodes] if edits.get("totalCount") == len(nodes) else None
+
+    def _merge_changes(self, pr: PullRequest, sha: str) -> list[str] | None:
+        why = ""
+        for _ in range(2):  # the network, mostly
+            try:
+                return self.git.changed(pr.repo, sha)
+            except Unknown as e:
+                why = str(e)
+        self.out(f"{pr.where}: the merge {sha[:7]} could not be looked at ({plain(why)}), so it counts as new code")
+        return None
 
     def _facts(self, repo: Repo, pr: PullRequest, common: dict[str, Any]) -> Facts:
         def in_base(sha: str) -> bool:
             return self._compare(repo.name, pr.base, sha, 1).get("ahead_by") == 0
-
-        def same_change(old: str, new: str) -> bool:
-            return nothing_new(*(self._compare(repo.name, pr.base, s, 100).get("files") or [] for s in (old, new)))
 
         free = dict(common["free_at"])
         if (pr.repo, pr.author) in common["coderabbit"] and "coderabbit" not in free:
@@ -244,7 +239,8 @@ class Pass:
         return Facts(now=self.now, order=self.config.order, quiet=self.config.quiet, patience=self.config.patience, required=repo.required,
                      owners=repo.owners or self.snap.default_owners, coderabbit_ignores=repo.coderabbit_ignores,
                      cubic_ignores=self.snap.cubic_ignores, free_at=free,
-                     coderabbit_busy_with=busy if busy != pr.where else "", in_base=in_base, same_change=same_change,
+                     coderabbit_busy_with=busy if busy != pr.where else "", in_base=in_base,
+                     merge_changes=lambda sha: self._merge_changes(pr, sha), editors=self._editors,
                      origins=lambda: self._origins(pr), only_a_bump=lambda: self._only_a_bump(pr), large=self.config.large)
 
     def _common(self, views: dict[str, dict[str, View]]) -> dict[str, Any]:
@@ -279,18 +275,19 @@ class Pass:
                     self._one(repo, pr, views[pr.where], common)
                 except (ApiError, KeyError, TypeError) as e:
                     self.snap.errors.append(f"{pr.where}: could not be decided ({type(e).__name__}: {e})")
+            self._statuses(repo)
             self._queue(repo)
 
     def _one(self, repo: Repo, pr: PullRequest, views: dict[str, View], common: dict[str, Any]) -> None:
         d = decide(pr, views, self._facts(repo, pr, common))
-        if d.ask and self.asks >= MAX_ASKS:
+        live = self.config.is_live(pr.repo)
+        if d.ask and live and self.asks >= MAX_ASKS:
             d = Decision("pending", "Waits for the next pass: enough requests in this one", log=d.log)
-        if d.ask:
+        if d.ask and live:  # where the router only logs, no request takes a turn
             self.asks += 1
             if d.ask.bot.key == "coderabbit":
                 common["busy"][(pr.repo, pr.author)] = pr.where
-        self.verdicts[(pr.repo, pr.number, pr.head)] = d.state
-        live = self.config.is_live(pr.repo)
+        self.decided[(pr.repo, pr.number)] = (pr, d, None)
         self.out(f"{'' if live else '[log only] '}{pr.where} {pr.head[:7]}: {d.state}: {d.why}"
                  + (f" [would post: {d.ask.body}]" if d.ask and not live else f" [posts: {d.ask.body}]" if d.ask else ""))
         for line in d.log:
@@ -305,20 +302,40 @@ class Pass:
         wants_comment = d.ask is not None or own is not None or d.state == "failure"
         if not live:
             return
-        self.plan.append({
-            "kind": "pull", "repo": pr.repo, "number": pr.number, "head": pr.head,
-            "status": None if pr.status == (d.state, d.why) else [d.state, d.why],
-            "ask": {"bot": d.ask.bot.key, "body": d.ask.body, "after": max((c.id for c in pr.comments), default=0),
-                    "account": self.config.account} if d.ask else None,
+        op = {
+            "kind": "pull", "repo": pr.repo, "number": pr.number, "head": pr.head, "status": None,
+            "ask": {"bot": d.ask.bot.key, "body": d.ask.body, "after": max((c.id for c in pr.comments), default=0), "account": self.config.account,
+                    "signs": {k: max(v.signs).isoformat() for k, v in views.items() if v.signs}} if d.ask else None,
             "comment": {"id": own.id if own else 0, "body": body, "asked": asked}
-            if wants_comment and (d.ask or own is None or own.body.strip() != body.strip()) else None})
+            if wants_comment and (d.ask or own is None or own.body.strip() != body.strip()) else None}
+        self.plan.append(op)
+        self.decided[(pr.repo, pr.number)] = (pr, d, op)
+
+    def _statuses(self, repo: Repo) -> None:
+        """One status per commit, which is what a status belongs to: success when every open
+        pull request with that head has it, or else what one of the others waits for."""
+        mine = [self.decided[(repo.name, n)] for n in repo.wanted if (repo.name, n) in self.decided]
+        unread = {head: n for n, head in repo.heads.items() if (repo.name, n) not in self.decided}
+        for head in dict.fromkeys(pr.head for pr, _, _ in mine):
+            same = sorted((x for x in mine if x[0].head == head), key=lambda x: (x[1].state == "success", x[0].number))
+            pr, d, op = same[0]
+            state, why = d.state, d.why
+            if state != "success" and len(same) > 1:
+                why = plain(f"#{pr.number}, with the same commit: {why}", 140)
+            elif state == "success" and head in unread:
+                state, why = "pending", f"#{unread[head]}, with the same commit, could not be read"
+            if (state, why) != (d.state, d.why):
+                self.out(f"    {repo.name} {head[:7]}: {state}: {why}")
+            if op and pr.status != (state, why):
+                op["status"] = [state, why]
 
     def _queue(self, repo: Repo) -> None:
         """A merge group is a new commit that no bot reads. It passes when every pull request
-        in it passed on the very head that was queued: this one, and those ahead of it."""
+        in it, this one and those ahead of it, passes now on the very head that was queued."""
         missing: list[str] = []
         for e in sorted(repo.queue, key=lambda e: e.position):
-            if "success" not in (self.verdicts.get((repo.name, e.number, e.pr_head)), e.pr_state):
+            pr, d, _ = self.decided.get((repo.name, e.number), (None, None, None))
+            if not (pr and d and pr.head == e.pr_head and d.state == "success"):
                 missing.append(f"#{e.number}")
             state, why = ("pending", f"No bot review yet of {', '.join(missing)}") if missing else (
                 "success", f"#{e.number} and all ahead of it passed on the commits that were queued")
@@ -330,7 +347,7 @@ class Pass:
 
 
 def plan(api: Api, config: Config, names: list[str], out: Callable[[str], None] = print,
-         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> tuple[int, list[dict[str, Any]], str]:
+         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc), git: Merges | None = None) -> tuple[int, list[dict[str, Any]], str]:
     live = "all repositories" if config.everywhere else ", ".join(sorted(config.live)) or "none"
     out(f"live: {live if config.has_token else 'none (no token)'}; bots: {', '.join(config.order)}")
     try:
@@ -338,11 +355,16 @@ def plan(api: Api, config: Config, names: list[str], out: Callable[[str], None] 
     except ApiError as e:
         out(f"::error::Could not read GitHub: {e}")
         return 1, [], "Could not read GitHub.\n"
-    p = Pass(api, config, snap, now(), out)
-    p.run()
+    git = git or Merges(f"https://github.com/{config.owner}")
+    p = Pass(api, config, snap, now(), git, out)
+    try:
+        p.run()
+    finally:
+        git.close()
     for error in snap.errors:
         out(f"::error::{plain(error)}")
-    out(f"API: {snap.requests} GraphQL requests, {snap.cost} points ({snap.remaining} left this hour), {p.compares} REST requests")
+    out(f"API: {snap.requests} GraphQL requests, {snap.cost} points ({snap.remaining} left this hour), {p.compares} REST requests; "
+        f"{len(git.known)} merges looked at in {git.spent:.0f} s")
     text = ["## Review router", "", "| Pull request | Verdict | Why |", "| --- | --- | --- |"]
     text += [f"| {where} | {state} | {why} |" for where, state, why in p.rows]
     return (1 if snap.errors else 0), p.plan, "\n".join(text) + "\n"
@@ -355,21 +377,33 @@ STILL = """
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     state isDraft headRefOid
-    comments(last: 30) { nodes { databaseId author { __typename login } authorAssociation createdAt body } }
+    comments(last: 100) { COMMENTS }
+    commits(last: 1) { nodes { commit { oid
+      coderabbit: checkSuites(first: 1, filterBy: {appId: 347564}) { RUNS }
+      cubic: checkSuites(first: 1, filterBy: {appId: 1082092}) { RUNS }
+    } } }
   } }
 }
-"""
+""".replace("COMMENTS", COMMENT_FIELDS).replace("RUNS", RUN_FIELDS)
 
 
 def _overtaken(api: Api, owner: str, op: dict[str, Any]) -> str:
-    """Why the request is no longer right: a push, or somebody else's request, since the
-    plan was made. The rest of the pass took a minute or so, and others post here too."""
+    """Why the request is no longer right: a push, somebody else's request, or a bot that
+    was seen since the plan was made: its check run began or ended, or it wrote. The rest
+    of the pass took a minute or so, and others post here too."""
     pr = (api.graphql(STILL, {"owner": owner, "name": op["repo"], "number": op["number"]}).get("repository") or {}).get("pullRequest")
     if not pr or pr["state"] != "OPEN" or pr["isDraft"] or pr["headRefOid"] != op["head"]:
         return "it changed since"
-    for c in parse_comments(pr["comments"]["nodes"]):
+    comments = parse_comments(pr["comments"]["nodes"])
+    for c in comments:
         if c.id > op["ask"]["after"] and bots.may_ask(c, op["ask"]["account"]) and any(b.asked_in(c.body) for b in BOTS.values()):
             return "somebody else just asked for a review"
+    head = next((c["commit"] for c in pr["commits"]["nodes"] if c["commit"]["oid"] == op["head"]), {})
+    runs = {CODERABBIT: parse_runs(op["head"], head.get("coderabbit")), CUBIC: parse_runs(op["head"], head.get("cubic"))}
+    for b in BOTS.values():
+        seen, known = bots.signs(b.login, runs.get(b.login, []), comments), when(op["ask"]["signs"].get(b.key))
+        if seen and (known is None or max(seen) > known):
+            return f"{b.name} was active since the plan"
     return ""
 
 
@@ -397,7 +431,7 @@ def expiry(api: Api, owner: str, now: datetime, out: Callable[[str], None] = pri
     return 1 if left <= EXPIRY_ERROR else 0
 
 
-def act(api: Api, owner: str, ops: list[dict[str, Any]], run_url: str, out: Callable[[str], None] = print) -> int:
+def act(api: Api, read: Api, owner: str, ops: list[dict[str, Any]], run_url: str, out: Callable[[str], None] = print) -> int:
     failed = 0
     for op in ops:
         where, base = f"{op['repo']}#{op['number']}", f"/repos/{owner}/{op['repo']}"
@@ -406,7 +440,7 @@ def act(api: Api, owner: str, ops: list[dict[str, Any]], run_url: str, out: Call
         try:
             comment = op["comment"]
             if op["ask"]:
-                if why := _overtaken(api, owner, op):
+                if why := _overtaken(read, owner, op):
                     out(f"{where}: no request posted: {why}")
                     continue
                 posted = api.post(f"{base}/issues/{op['number']}/comments", {"body": op["ask"]["body"]}) or {}
@@ -447,7 +481,7 @@ def main(argv: list[str]) -> int:
             ops = json.load(f)
         api = Http(token)
         # The writes first: a token about to end still works today.
-        return max(act(api, owner, ops, env.get("RUN_URL") or ""), expiry(api, owner, datetime.now(timezone.utc)))
+        return max(act(api, Http(env.get("READ_TOKEN") or token), owner, ops, env.get("RUN_URL") or ""), expiry(api, owner, datetime.now(timezone.utc)))
     names = load_repos()
     try:
         config = Config.from_env(env, names)

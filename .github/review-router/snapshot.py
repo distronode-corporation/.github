@@ -11,7 +11,7 @@ The closed ones are there for the quota: a bot that said "limit reached" on a pu
 that has since been merged is still at its limit.
 
 Everything here is public data. Text from a pull request or a comment is only ever matched
-against patterns; it is never run, and never decides who may do what.
+against patterns; it is never run.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from ignored import Rules, coderabbit_rules, cubic_rules
 
 CONTEXT = "bot-review"
 # GitHub's ids of the two apps that report check runs. A check run carries the app that
-# made it, so nobody else can write one in its name.
+# made it.
 CODERABBIT_APP, CUBIC_APP = 347564, 1082092
 CODERABBIT, CUBIC, CODEX = "coderabbitai", "cubic-dev-ai", "chatgpt-codex-connector"
 
@@ -36,9 +36,12 @@ REPOS_PER_QUERY = 6
 PRS_PER_QUERY = 4
 WORKERS = 4
 MAX_PAGES = 10
+# Further pages of a repository's open pull requests, so 300 in all, the last changed first.
+MAX_OPEN_PAGES = 2
 # Closed pull requests are read in full when they changed within this time.
 RECENT = timedelta(hours=2)
 
+OPEN_FIELDS = "pageInfo { hasNextPage endCursor } nodes { number isDraft baseRefName headRefOid }"
 REPO_FRAGMENT = """
 fragment R on Repository {
   nameWithOwner
@@ -50,11 +53,10 @@ fragment R on Repository {
   mergeQueue { entries(first: 20) { nodes {
     position
     headCommit { oid status { context(name: "bot-review") { state description } } }
-    pullRequest { number headRefOid commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state } } } } } }
+    pullRequest { number headRefOid }
   } } }
   open: pullRequests(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
-    pageInfo { hasNextPage }
-    nodes { number isDraft baseRefName }
+    OPEN_FIELDS
   }
   closed: pullRequests(states: [MERGED, CLOSED], first: 5, orderBy: {field: UPDATED_AT, direction: DESC}) {
     nodes { number updatedAt commits(last: 1) { nodes { commit { oid
@@ -63,9 +65,9 @@ fragment R on Repository {
     } } } }
   }
 }
-"""
+""".replace("OPEN_FIELDS", OPEN_FIELDS)
 
-COMMENT_FIELDS = """pageInfo { hasNextPage endCursor }
+COMMENT_FIELDS = """pageInfo { hasPreviousPage startCursor }
     nodes { databaseId author { __typename login } authorAssociation editor { login } createdAt lastEditedAt body }"""
 FILE_FIELDS = "totalCount pageInfo { hasNextPage endCursor } nodes { path additions deletions }"
 CHECK_FIELDS = """pageInfo { hasNextPage endCursor }
@@ -80,16 +82,15 @@ fragment P on PullRequest {
   id number createdAt isDraft isCrossRepository isInMergeQueue baseRefName headRefName headRefOid
   additions deletions authorAssociation
   author { __typename login }
-  labels(first: 50) { nodes { name } }
-  timelineItems(last: 50, itemTypes: [LABELED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT, READY_FOR_REVIEW_EVENT, BASE_REF_CHANGED_EVENT]) { nodes {
+  timelineItems(last: 100, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, READY_FOR_REVIEW_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]) { nodes {
     __typename
-    ... on LabeledEvent { createdAt label { name } actor { __typename login } }
     ... on HeadRefForcePushedEvent { createdAt afterCommit { oid } }
     ... on ReadyForReviewEvent { createdAt }
     ... on BaseRefChangedEvent { createdAt }
+    ... on AutomaticBaseChangeSucceededEvent { createdAt }
   } }
-  comments(first: 100) { COMMENTS }
-  reviews(last: 50) { nodes { author { __typename login } submittedAt } }
+  comments(last: 100) { COMMENTS }
+  reviews(last: 100) { nodes { id author { __typename login } state submittedAt lastEditedAt body commit { oid } } }
   files(first: 100) { FILES }
   commits(last: 12) { totalCount nodes { commit {
     oid author { user { login } } signature { isValid wasSignedByGitHub } parents(first: 5) { nodes { oid } }
@@ -112,14 +113,20 @@ query($owner: String!, $name: String!, $number: Int!) {
   COST repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid
     commits(first: 100) { totalCount nodes { commit { oid parents(first: 5) { nodes { oid } }
       associatedPullRequests(first: 5) { nodes { number merged headRefOid mergeCommit { oid }
-        commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state } } } } } } }
+        commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state creator { login } } } } } } } }
     } } }
   } }
 }
 """.replace("COST", COST)
 
-# What outside text keeps when the router repeats it: a check, a branch and a login are
-# named by whoever opened the pull request, and the router speaks as a trusted account.
+# Who edited one review. Asked only for one that was edited and holds the override.
+EDITORS = """
+query($id: ID!) {
+  COST node(id: $id) { ... on PullRequestReview { userContentEdits(first: 100) { totalCount nodes { editor { login } } } } }
+}
+""".replace("COST", COST)
+
+# What outside text (the name of a check, a branch, a login) keeps when the router repeats it.
 UNSAFE = re.compile(r"[^\w .,:;()/#+=%'-]+")
 
 
@@ -174,7 +181,7 @@ class Commit:
     oid: str
     parents: list[str]
     author: str
-    signed: bool = False  # by GitHub itself, as every commit of Dependabot's is: an author is only a claim
+    signed: bool = False  # by GitHub itself, as every commit of Dependabot's is
 
 
 @dataclass
@@ -195,11 +202,16 @@ class Check:
 
 
 @dataclass
-class Label:
-    name: str
+class Review:
+    """A person's review. `commit` is GitHub's own record of the head it was submitted on."""
+
+    id: str
+    author: str
+    state: str
     at: datetime
-    actor: str
-    user: bool
+    edited: bool
+    body: str
+    commit: str
 
 
 @dataclass
@@ -220,9 +232,10 @@ class PullRequest:
     pushed: datetime  # when the code to review last changed: a push, or a new base branch
     ready: datetime
     retargeted: datetime | None = None  # by hand; GitHub's own, after a merge, does not count
-    labels: set[str] = field(default_factory=set)
-    labelled: list[Label] = field(default_factory=list)
+    base_since: datetime | None = None  # the last new base branch of either kind
     comments: list[Comment] = field(default_factory=list)
+    all_comments: bool = True  # whether `comments` holds every one, or only the newest
+    reviews: list[Review] = field(default_factory=list)  # by people
     reviewers: list[tuple[str, datetime]] = field(default_factory=list)  # bots that posted a review
     files: list[tuple[str, int]] = field(default_factory=list)  # every one, or none when they are too many to read
     commits: list[Commit] = field(default_factory=list)
@@ -247,7 +260,6 @@ class QueueEntry:
     position: int
     number: int
     pr_head: str
-    pr_state: str  # the `bot-review` state on the pull request's head
     commit: str
     status: tuple[str, str] | None
 
@@ -264,6 +276,7 @@ class Repo:
     old_cubic_runs: list[Run] = field(default_factory=list)
     queue: list[QueueEntry] = field(default_factory=list)
     wanted: list[int] = field(default_factory=list)
+    heads: dict[int, str] = field(default_factory=dict)  # of every pull request in `wanted`
     wanted_recent: list[int] = field(default_factory=list)
 
 
@@ -300,8 +313,8 @@ def _text(node: dict[str, Any] | None) -> str:
     return (node or {}).get("text") or ""
 
 
-def _cursor(block: dict[str, Any]) -> str:
-    return re.sub(r"[^\w+/=:-]", "", block["pageInfo"].get("endCursor") or "")
+def _cursor(block: dict[str, Any], key: str = "endCursor") -> str:
+    return re.sub(r"[^\w+/=:-]", "", block["pageInfo"].get(key) or "")
 
 
 def parse_runs(commit: str, suites: dict[str, Any] | None) -> list[Run]:
@@ -355,6 +368,7 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
     pushed = max(forced) if forced else min(suites) if suites else created
     # Another base branch is another change to review, on the same head.
     moved = [t for e in events if e["__typename"] == "BaseRefChangedEvent" and (t := when(e.get("createdAt")))]
+    moved_by_github = [t for e in events if e["__typename"] == "AutomaticBaseChangeSucceededEvent" and (t := when(e.get("createdAt")))]
     pushed = max([pushed, *moved])
     readied = [t for e in events if e["__typename"] == "ReadyForReviewEvent" and (t := when(e.get("createdAt")))]
     author = node.get("author") or {}
@@ -378,11 +392,12 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
         author_bot=author.get("__typename") == "Bot", association=node.get("authorAssociation") or "NONE",
         lines=(node.get("additions") or 0) + (node.get("deletions") or 0),
         pushed=pushed, ready=max([pushed, created, *readied]), retargeted=max(moved, default=None),
-        labels={x["name"] for x in _nodes(node.get("labels"))},
-        labelled=[Label(e["label"]["name"], t, (e.get("actor") or {}).get("login") or "ghost",
-                        (e.get("actor") or {}).get("__typename") == "User")
-                  for e in events if e["__typename"] == "LabeledEvent" and (t := when(e.get("createdAt")))],
+        base_since=max(moved + moved_by_github, default=None),
         comments=parse_comments(_nodes(node.get("comments"))),
+        all_comments=not ((node.get("comments") or {}).get("pageInfo") or {}).get("hasPreviousPage"),
+        reviews=[Review(r.get("id") or "", r["author"]["login"], r.get("state") or "", t, bool(r.get("lastEditedAt")),
+                        r.get("body") or "", (r.get("commit") or {}).get("oid") or "")
+                 for r in _nodes(node.get("reviews")) if (r.get("author") or {}).get("__typename") == "User" and (t := when(r.get("submittedAt")))],
         reviewers=[(r["author"]["login"], t) for r in _nodes(node.get("reviews"))
                    if (r.get("author") or {}).get("__typename") == "Bot" and (t := when(r.get("submittedAt")))],
         files=files,
@@ -391,8 +406,9 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
         status=(status["state"].lower(), status.get("description") or "") if status else None)
 
 
-def parse_origins(node: dict[str, Any], head: str) -> list[Origin]:
-    """Empty when there are too many commits to read at once, or the head has moved."""
+def parse_origins(node: dict[str, Any], head: str, account: str) -> list[Origin]:
+    """Empty when there are too many commits to read at once, or the head has moved. A
+    `bot-review` counts when `account`, the router's, set it."""
     block = node["commits"]
     if node["headRefOid"] != head or block["totalCount"] > len(block["nodes"]):
         return []
@@ -400,9 +416,10 @@ def parse_origins(node: dict[str, Any], head: str) -> list[Origin]:
     for c in (x["commit"] for x in _nodes(block)):
         reviewed = []
         for p in _nodes(c.get("associatedPullRequests")):
-            states = [((x["commit"].get("status") or {}).get("context") or {}).get("state")
-                      for x in _nodes(p.get("commits")) if x["commit"]["oid"] == p["headRefOid"]]
-            if p.get("merged") and (p.get("mergeCommit") or {}).get("oid") == c["oid"] and states == ["SUCCESS"]:
+            marks = [(x["commit"].get("status") or {}).get("context") or {}
+                     for x in _nodes(p.get("commits")) if x["commit"]["oid"] == p["headRefOid"]]
+            passed = [(m.get("state"), (m.get("creator") or {}).get("login")) for m in marks] == [("SUCCESS", account)]
+            if p.get("merged") and (p.get("mergeCommit") or {}).get("oid") == c["oid"] and passed:
                 reviewed.append(p["number"])
         out.append(Origin(Commit(c["oid"], [p["oid"] for p in _nodes(c.get("parents"))], ""), reviewed))
     return out
@@ -411,14 +428,13 @@ def parse_origins(node: dict[str, Any], head: str) -> list[Origin]:
 def parse_repo(node: dict[str, Any], central_coderabbit: str, now: datetime) -> Repo:
     name = node["nameWithOwner"].split("/", 1)[1]
     branch = node["defaultBranchRef"]["name"]
-    if node["open"]["pageInfo"]["hasNextPage"]:
-        raise ApiError(f"{name}: more than 100 open pull requests")
     required = {(c["context"], c.get("integrationId")) for r in _nodes(node["defaultBranchRef"].get("rules"))
                 if r["type"] == "REQUIRED_STATUS_CHECKS" for c in (r.get("parameters") or {}).get("requiredStatusChecks") or []}
     repo = Repo(name=name, default_branch=branch, required=sorted(required, key=lambda x: (x[0], x[1] or 0)),
                 owners=code_owners(_text(node.get("owners"))),
                 coderabbit_ignores=coderabbit_rules(central_coderabbit, _text(node.get("coderabbit"))))
-    repo.wanted = [p["number"] for p in _nodes(node["open"]) if considered(p["baseRefName"], p["isDraft"], branch)]
+    repo.heads = {p["number"]: p["headRefOid"] for p in _nodes(node["open"]) if considered(p["baseRefName"], p["isDraft"], branch)}
+    repo.wanted = list(repo.heads)
     for p in _nodes(node.get("closed")):
         if (when(p.get("updatedAt")) or now) >= now - RECENT:
             repo.wanted_recent.append(p["number"])
@@ -428,16 +444,9 @@ def parse_repo(node: dict[str, Any], central_coderabbit: str, now: datetime) -> 
         pr, commit = e.get("pullRequest"), e.get("headCommit")
         if not pr or not commit:
             continue  # its merge group is not built yet
-        states = [((c["commit"].get("status") or {}).get("context") or {}).get("state") or ""
-                  for c in _nodes(pr.get("commits")) if c["commit"]["oid"] == pr["headRefOid"]]
         mark = (commit.get("status") or {}).get("context")
-        repo.queue.append(QueueEntry(e.get("position") or 0, pr["number"], pr["headRefOid"], (states or [""])[0].lower(),
-                                     commit["oid"], (mark["state"].lower(), mark.get("description") or "") if mark else None))
+        repo.queue.append(QueueEntry(e.get("position") or 0, pr["number"], pr["headRefOid"], commit["oid"], (mark["state"].lower(), mark.get("description") or "") if mark else None))
     return repo
-
-
-class TooMany(ApiError):
-    pass
 
 
 class Reader:
@@ -484,23 +493,36 @@ class Reader:
                         self.snap.errors.append(f"{label(key)}: could not be read ({type(e).__name__}: {e})")
 
     def _rest(self, node: dict[str, Any], name: str, fields: str) -> None:
-        """Appends the further pages of a pull request's connection to it, in place."""
+        """Appends the further pages of a pull request's connection to it, in place, as far
+        as MAX_PAGES. What is left out shows: in `totalCount`, or in `pageInfo`. Comments
+        are read from the newest back."""
         block = node[name]
+        more, key, page = ("hasPreviousPage", "startCursor", "last: 100, before") if name == "comments" else (
+            "hasNextPage", "endCursor", "first: 100, after")
         for _ in range(MAX_PAGES):
+            if not block["pageInfo"][more]:
+                return
+            found = self._query(f'query {{ {COST} node(id: "{node["id"]}") {{ ... on PullRequest {{ '
+                                f'{name}({page}: "{_cursor(block, key)}") {{ {fields} }} }} }} }}')["node"][name]
+            block["nodes"] += found["nodes"]
+            block["pageInfo"] = found["pageInfo"]
+
+    def _all_open(self, name: str, node: dict[str, Any]) -> None:
+        """The further pages of a repository's open pull requests, as far as MAX_OPEN_PAGES."""
+        block = node["open"]
+        for _ in range(MAX_OPEN_PAGES):
             if not block["pageInfo"]["hasNextPage"]:
                 return
-            more = self._query(f'query {{ {COST} node(id: "{node["id"]}") {{ ... on PullRequest {{ '
-                               f'{name}(first: 100, after: "{_cursor(block)}") {{ {fields} }} }} }} }}')["node"][name]
-            block["nodes"] += more["nodes"]
-            block["pageInfo"] = more["pageInfo"]
-        raise TooMany(f"too many pages of {name}")
+            found = self._query(f'query {{ {COST} repository(owner: "{self.owner}", name: "{name}") {{ pullRequests(states: OPEN, first: 100, '
+                                f'orderBy: {{field: UPDATED_AT, direction: DESC}}, after: "{_cursor(block)}") {{ {OPEN_FIELDS} }} }} }}')
+            block["nodes"] += found["repository"]["pullRequests"]["nodes"]
+            block["pageInfo"] = found["repository"]["pullRequests"]["pageInfo"]
+        if block["pageInfo"]["hasNextPage"]:
+            self.snap.errors.append(f"{name}: more than {len(block['nodes'])} open pull requests; the ones changed longest ago are left out")
 
     def _complete(self, node: dict[str, Any]) -> None:
         self._rest(node, "comments", COMMENT_FIELDS)
-        try:
-            self._rest(node, "files", FILE_FIELDS)
-        except TooMany:
-            pass  # parse_pr counts them: a list that is cut short is not used
+        self._rest(node, "files", FILE_FIELDS)
         for c in _nodes(node.get("head")):
             contexts = ((c["commit"].get("statusCheckRollup") or {}).get("contexts"))
             for _ in range(MAX_PAGES):
@@ -527,10 +549,14 @@ class Reader:
         snap.default_owners = code_owners(_text((data.get("c") or {}).get("object")))
         found: dict[str, Repo] = {}
 
+        def use_repo(name: str, node: dict[str, Any]) -> None:
+            self._all_open(name, node)
+            found[name] = parse_repo(node, central, now)
+
         self._each(names, REPOS_PER_QUERY,
                    lambda batch: REPO_FRAGMENT + f"query {{ {COST} " + " ".join(
                        f'k{i}: repository(owner: "{self.owner}", name: "{n}") {{ ...R }}' for i, n in enumerate(batch)) + " }",
-                   lambda n, node: found.__setitem__(n, parse_repo(node, central, now)), str)
+                   use_repo, str)
         snap.repos = [found[n] for n in names if n in found]
 
         def use(key: tuple[str, int, bool], node: dict[str, Any]) -> None:

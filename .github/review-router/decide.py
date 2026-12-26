@@ -1,6 +1,6 @@
 """What to do about one pull request: a verdict for its `bot-review` status, and at most
 one request to one bot. No network and no clock of its own: everything comes in as data,
-and the two questions that need GitHub's compare API come in as functions.
+and what has to be asked of GitHub or git comes in as functions.
 
 The order of the checks is the design:
 
@@ -13,21 +13,25 @@ The order of the checks is the design:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable
 
-from bots import BOTS, Answer, Bot, View
+from bots import BOTS, FENCED, Answer, Bot, View
 from ignored import Rules
-from snapshot import CONTEXT, Commit, Origin, PullRequest, plain
+from snapshot import CONTEXT, Commit, Origin, PullRequest, Review, plain
 
 OVERRIDE = "bot-review-override"
+OVERRIDE_LINE = re.compile(rf"^[ \t]*{OVERRIDE}[ \t]*\r?$", re.M)
 CUBIC_MAX_LINES = 3000
 # The two files a version bump of the organization's text check changes, one line of one.
 BUMPED = (".github/workflows/public-hygiene.yml", ".github/workflows/public-text.yml")
 # After an answer that names no time, a bot is asked again for the same commit after this.
 AGAIN = timedelta(hours=1)
-# Merges looked through on one pull request; each costs up to three requests to GitHub.
+# A merge may differ from git's own in this file: its headings move with every merge.
+CHANGELOG = "CHANGELOG.md"
+# Merges looked through on one pull request; each costs a request to GitHub and some git.
 MAX_MERGES = 5
 # Checks that never hold a review back: this router's own, the bots' own, and the one that
 # is red while a bot's finding is open.
@@ -74,7 +78,10 @@ class Facts:
     # Another pull request of this author and repository that CodeRabbit is busy with.
     coderabbit_busy_with: str = ""
     in_base: Callable[[str], bool] = lambda sha: False
-    same_change: Callable[[str, str], bool] = lambda old, new: False
+    # The files in which a merge commit is not the merge git makes by itself; None: unknown.
+    merge_changes: Callable[[str], list[str] | None] = lambda sha: None
+    # Everyone who edited a review; None: unknown.
+    editors: Callable[[Review], list[str] | None] = lambda review: None
     # A pull request with more changed lines than this is Codex's alone; 0: no such rule.
     large: int = 0
     # Whether the one changed line only moves the pin of a workflow of ours forward.
@@ -93,51 +100,56 @@ def _soon(t: datetime, now: datetime) -> str:
 
 
 def _merged_into(commit: Commit, inside: set[str], facts: Facts) -> str:
-    """The pull request's own parent of a merge commit whose other parents are all in the
-    base branch; "" for any other commit."""
+    """The pull request's own parent of a merge commit whose other parent is in the base
+    branch; "" for any other commit."""
     own = [p for p in commit.parents if p in inside]
-    if len(commit.parents) < 2 or len(own) != 1 or not all(facts.in_base(p) for p in commit.parents if p != own[0]):
+    if len(commit.parents) != 2 or len(own) != 1 or not all(facts.in_base(p) for p in commit.parents if p != own[0]):
         return ""
     return own[0]
 
 
-def _merges_add_nothing(merges: list[Commit], inside: set[str], facts: Facts) -> bool:
-    """Whether each of these only brings in the base branch. A merge can carry anything:
-    resolved conflicts, or code that is in neither parent."""
-    return len(merges) <= MAX_MERGES and all(
-        (own := _merged_into(c, inside, facts)) != "" and facts.same_change(own, c.oid) for c in merges)
+def _adds_nothing(merges: list[Commit], facts: Facts) -> bool:
+    """Whether each of these is the merge git makes by itself, but for files no bot reads
+    and the changelog."""
+    def fine(path: str) -> bool:
+        return path == CHANGELOG or (facts.coderabbit_ignores.skips(path) and facts.cubic_ignores.skips(path))
+
+    return all((changed := facts.merge_changes(c.oid)) is not None and all(fine(p) for p in changed) for c in merges)
+
+
+def _only_bring_in_the_base(merges: list[Commit], inside: set[str], facts: Facts) -> bool:
+    return len(merges) <= MAX_MERGES and all(_merged_into(c, inside, facts) for c in merges) and _adds_nothing(merges, facts)
 
 
 def reader_of(pr: PullRequest, views: dict[str, View], facts: Facts) -> tuple[View, str] | None:
     """The bot that read the latest code, and the commit it read. Merges from the base
-    branch are looked through, but only while they add nothing to the pull request's own
-    change: a merge can carry hand-written conflict resolutions."""
+    branch are looked through, but only while they add nothing of their own."""
     commits = {c.oid: c for c in pr.commits}
-    oid = pr.head
-    for _ in range(len(pr.commits) + 1):
+    oid, since = pr.head, []  # type: tuple[str, list[Commit]]
+    while True:
         for v in views.values():
             if oid in v.read:
-                return (v, oid) if oid == pr.head or facts.same_change(oid, pr.head) else None
-        oid = _merged_into(commits[oid], set(commits), facts) if oid in commits else ""
-        if not oid:
+                return (v, oid) if _adds_nothing(since, facts) else None
+        own = _merged_into(commits[oid], set(commits), facts) if oid in commits and len(since) < MAX_MERGES else ""
+        if not own:
             return None
-    return None
+        since.append(commits[oid])
+        oid = own
 
 
 def _reviewed_before(pr: PullRequest, facts: Facts) -> bool:
     """Whether every commit of a release is the merge of another pull request that passed
-    on its own head. The branch's name proves nothing: anyone who can push can make a
-    `release/` branch, and commits have been pushed straight to real ones."""
+    on its own head, or a merge that only brings in the base branch."""
     origins = facts.origins()
     rest = [o.commit for o in origins if not any(n != pr.number for n in o.reviewed_in)]
-    return bool(origins) and _merges_add_nothing(rest, {o.commit.oid for o in origins}, facts)
+    return bool(origins) and _only_bring_in_the_base(rest, {o.commit.oid for o in origins}, facts)
 
 
 def exempt(pr: PullRequest, facts: Facts) -> str:
     if pr.author == "dependabot" and pr.author_bot:
         own = [c for c in pr.commits if len(c.parents) < 2]
         if (pr.all_commits and own and all(c.author == "dependabot" and c.signed for c in own)
-                and _merges_add_nothing([c for c in pr.commits if len(c.parents) > 1], {c.oid for c in pr.commits}, facts)):
+                and _only_bring_in_the_base([c for c in pr.commits if len(c.parents) > 1], {c.oid for c in pr.commits}, facts)):
             return "Dependabot pull requests need no bot review"
     if pr.base == pr.default_branch and pr.head_ref.startswith("release/") and not pr.cross and _reviewed_before(pr, facts):
         return "a release: each commit passed bot-review on its own pull request"
@@ -149,28 +161,36 @@ def exempt(pr: PullRequest, facts: Facts) -> str:
 
 
 def overridden(pr: PullRequest, facts: Facts, log: list[str]) -> str:
-    """The code owner who put the override label on this head, or ""."""
-    if OVERRIDE not in pr.labels:
-        return ""
-    last = max((x for x in pr.labelled if x.name == OVERRIDE), key=lambda x: x.at, default=None)
-    if last is None or not last.user or last.actor.lower() not in facts.owners:
-        log.append(f"{OVERRIDE} ignored: added by {last.actor if last else 'an unknown account'}, not a code owner")
-        return ""
-    if last.at < pr.pushed:
-        log.append(f"{OVERRIDE} ignored: added before the last push")
-        return ""
-    return last.actor
+    """The code owner who reviewed this very head with the override on a line of its own,
+    or "". GitHub records the commit a review was submitted on."""
+    ignored = ""
+    for x in sorted(pr.reviews, key=lambda x: x.at, reverse=True):
+        if x.state not in ("APPROVED", "COMMENTED") or x.commit != pr.head or not OVERRIDE_LINE.search(FENCED.sub("", x.body)):
+            continue
+        if x.author.lower() not in facts.owners:
+            why = "is not a code owner"
+        elif pr.base_since and x.at <= pr.base_since:
+            why = "wrote it before the base branch changed"
+        elif x.edited and set(facts.editors(x) or [""]) != {x.author}:
+            why = "is not the only one who edited it"
+        else:
+            return x.author
+        ignored = ignored or f"{OVERRIDE} ignored: {x.author} {why}"
+    if ignored:
+        log.append(ignored)
+    return ""
 
 
 def ci(pr: PullRequest, facts: Facts) -> str:
     """Why the CI checks do not allow a review yet, or "". Where the branch requires none
-    (a release branch), every check there is has to be done and green."""
+    (a release branch), every check there is has to be done and green. Of a commit status
+    GitHub does not say which app set it, so its name is enough."""
     newest: dict[tuple[str, int | None], str] = {}
     for c in sorted(pr.checks, key=lambda c: (c.at is not None, c.at or facts.now)):
         newest[(c.name, c.app)] = c.state
     if pr.base == pr.default_branch and facts.required:
         wanted = [(name, app) for name, app in facts.required if name not in NOT_CI]
-        states = {name: [s for (n, a), s in newest.items() if n == name and (app is None or a == app)] for name, app in wanted}
+        states = {name: [s for (n, a), s in newest.items() if n == name and (app is None or a in (app, None))] for name, app in wanted}
     else:
         states = {}
         for (n, _), s in newest.items():
@@ -240,7 +260,7 @@ def decide(pr: PullRequest, views: dict[str, View], facts: Facts) -> Decision:
     if why := exempt(pr, facts):
         return Decision("success", f"Exempt: {why}")
     if who := overridden(pr, facts, log):
-        return Decision("success", f"Override: {OVERRIDE} added by {who}", log=log)
+        return Decision("success", f"Override: {OVERRIDE} in a review by {who}", log=log)
 
     # Every bot, also one that is not in the order: a person may have asked it.
     for v in views.values():
@@ -256,13 +276,17 @@ def decide(pr: PullRequest, views: dict[str, View], facts: Facts) -> Decision:
     if now < settled:
         return Decision("pending", f"Waits until {clock(settled, now)} for more pushes", log=log, faults=faults)
 
+    if not pr.all_comments:
+        return Decision("pending", "Too many comments to read them all, so no request: an earlier one could be missing", faults=faults,
+                        log=log + [f"only its newest {len(pr.comments):,} comments were read: ask a bot by hand, or use {OVERRIDE}"])
+
     order = [BOTS[k] for k in facts.order]
     known = [b for b in order if b.incremental and views[b.key].known]
     if known:  # the one that reviewed it last goes first, since it now reads the new commits only
         last = max(known, key=lambda b: _last_review(pr, views[b.key]))
         order = [last] + [b for b in order if b is not last]
     large = bool(facts.large) and size(pr, facts) > facts.large
-    if not pr.trusted:  # also a large one: a stranger's code does not spend the paid allowance
+    if not pr.trusted:  # also a large one: the paid allowance is for the organization's own
         order = [b for b in order if b.key == "coderabbit"]
         large = False
     elif large and "codex" not in facts.order:
@@ -294,8 +318,8 @@ def decide(pr: PullRequest, views: dict[str, View], facts: Facts) -> Decision:
             return Decision("pending", f"Asked {bot.name} at {clock(now, now)}", ask=Ask(bot, body), log=log + no, faults=faults)
     if large:  # pending also when its tries are used up: no other bot is coming
         when = f", next try after {_soon(later[0][0], now)}" if later else ""
-        return Decision("pending", f"Over {facts.large:,} lines, so Codex only (or the label {OVERRIDE}). {no[0]}{when}", log=log + no, faults=faults)
+        return Decision("pending", f"Over {facts.large:,} lines, so Codex only (or an owner's {OVERRIDE}). {no[0]}{when}", log=log + no, faults=faults)
     if later:
         at, bot = min(later, key=lambda x: x[0])
         return Decision("pending", f"No review bot is free. {bot.name} is asked again after {_soon(at, now)}", log=log + no, faults=faults)
-    return Decision("failure", "No review bot will read this commit. A code owner can add " + OVERRIDE, log=log + no, faults=faults)
+    return Decision("failure", "No review bot will read this commit. A code owner can review it with " + OVERRIDE, log=log + no, faults=faults)

@@ -15,7 +15,7 @@ What counts as "the bot read this commit":
 - Codex: its own summary comment holds a hidden state with this commit and `completed`.
 
 Check runs carry the app that made them, and a comment carries its author and last editor,
-so none of the three can be written by anyone else.
+which is how each is known to be the bot's own.
 """
 
 from __future__ import annotations
@@ -54,14 +54,14 @@ class Bot:
 
 
 BOTS = {b.key: b for b in (
-    # Slowest of 155 finished reviews: 863 seconds. Its limit is hourly, so several tries.
+    # Slowest finished review on 594 pull requests: 1,633 seconds. Its limit is hourly, so several tries.
     Bot("coderabbit", "CodeRabbit", CODERABBIT, "@coderabbitai review", "@coderabbitai review",
         # Alone on its line, or CodeRabbit does not take it as a command.
-        re.compile(r"^\s*@coderabbitai\s+(?:full\s+)?review\s*(?:--[^\n]*)?$", re.I | re.M), timedelta(minutes=30), 8),
-    # Slowest of 184: 540 seconds. A bare mention is a full review too. Asked for new
+        re.compile(r"^\s*@coderabbitai\s+(?:full\s+)?review\s*(?:--[^\n]*)?$", re.I | re.M), timedelta(minutes=45), 8),
+    # Slowest on the same: 2,162 seconds, and 6 took over 20 minutes. A bare mention is a full review too. Asked for new
     # commits only, it reviews nothing when the commit it read last is gone.
     Bot("cubic", "cubic", CUBIC, "@cubic-dev-ai review this PR", "@cubic-dev-ai incremental review",
-        re.compile(r"^\s*@cubic(?:-dev-ai)?(?:\s*$|\b[^\n]*\b(?:review|rerun|ultrareview)\b)", re.I | re.M), timedelta(minutes=20), 3),
+        re.compile(r"^\s*@cubic(?:-dev-ai)?(?:\s*$|\b[^\n]*\b(?:review|rerun|ultrareview)\b)", re.I | re.M), timedelta(minutes=45), 3),
     # Slowest of 23: 146 seconds. It always reads the whole pull request.
     Bot("codex", "Codex", CODEX, "@codex review", "@codex review",
         re.compile(r"^\s*@codex\b(?!\s+security)[^\n]*\breview\b", re.I | re.M), timedelta(minutes=20), 3, incremental=False),
@@ -109,9 +109,14 @@ CODEX_SETUP = re.compile(r"\b(?:create|connect|link|set ?up|sign ?in)\b[^.\n]{0,
 
 
 def may_ask(c: Comment, account: str) -> bool:
-    """Whose request counts. The bots ignore a passer-by's, and so does the router: it
-    would otherwise wait for (and then give up on) a review nobody started."""
+    """Whose request counts: the same people's as with the bots."""
     return not c.bot and (c.author == account or c.association in ("OWNER", "MEMBER", "COLLABORATOR"))
+
+
+def signs(login: str, runs: list[Run], comments: list[Comment]) -> list[datetime]:
+    """Each time a bot was seen: its check runs begin and end, and it writes and edits comments."""
+    return [t for r in runs for t in (r.started, r.completed) if t] + [
+        t for c in comments if c.bot and c.author == login for t in (c.created, c.changed)]
 
 
 def wait_quoted(text: str) -> timedelta | None:
@@ -233,8 +238,7 @@ def read(bot: Bot, pr: PullRequest, account: str, now: datetime) -> View:
     if pr.retargeted:
         v.read = {commit: at for commit, at in v.read.items() if at >= pr.retargeted}
     v.known = v.known or bool(v.read) or any(login == bot.login for login, _ in pr.reviewers)
-    v.signs = [t for r in runs for t in (r.started, r.completed) if t]
-    v.signs += [t for c in pr.comments if c.bot and c.author == bot.login for t in (c.created, c.changed)]
+    v.signs = signs(bot.login, runs, pr.comments)
 
     # What it said about this head: since the last request for it, or else since the push.
     last = v.asked[-1].created if v.asked else None
