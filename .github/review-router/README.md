@@ -146,7 +146,7 @@ No verdict is ever taken from the marker.
 | | CodeRabbit | cubic | Codex |
 | --- | --- | --- | --- |
 | Its limit | One review an hour per author and repository, as measured; the wait it quotes is used when it gives one | Monthly, for the whole organization; it names the day it is back | Not quoted: asked again after 3 hours |
-| Slowest review seen | 27 minutes | 36 minutes | 2.4 minutes, of 23 |
+| Slowest review seen | 27 minutes | 36 minutes | 3.2 minutes, of 25 |
 | Given up after | 45 minutes | 45 minutes | 20 minutes |
 | Requests per commit | 8 | 3 | 3 |
 
