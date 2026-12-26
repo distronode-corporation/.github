@@ -72,6 +72,9 @@ reviews:
 """
 
 
+BEFORE_MERGE, MERGED = "2026-12-20T09:00:00Z", "2026-12-20T10:00:00Z"
+
+
 def ago(minutes: float) -> datetime:
     return NOW - timedelta(minutes=minutes)
 
@@ -510,6 +513,9 @@ class Waiting(Case):
             self.check(both("failed", status), "pending", "Waits for CI: test did not pass")
             self.check(both("running", status), "pending", "Waits for CI: test not finished")
         self.check(both("ok", "failed", None), "pending", "Waits for CI: test did not pass")  # no app is named
+        for checks in ([Check("test", 1, "ok", ago(5)), Check("test", 1, "running", None)], [Check("test", 1, "running", None), Check("test", 1, "ok", ago(5))]):
+            self.check(Scenario(checks=checks), "pending", "Waits for CI: test not finished")  # queued again, no time yet
+        self.assertIsNotNone(Scenario(checks=[Check("test", 1, "failed", None), Check("test", 1, "ok", ago(5))]).decide().ask)
         self.check(Scenario(checks=[Check("test", None, "failed", ago(5)), Check("test", 2, "ok", ago(1))]), "pending", "Waits for CI: test did not pass")
 
     def test_checks_that_are_not_ci(self) -> None:
@@ -654,8 +660,23 @@ class Falling(Case):
             self.check(Scenario(pushed=30).asks("codex", 6).codex(HEAD, 5, status), "pending", "Codex is reviewing")
 
     def test_the_words_under_a_codex_review_are_no_refusal(self) -> None:
-        self.assertIn("set up Codex", json.dumps(PULLS["worldinmotion-390"]) + CODEX_STATE + "set up Codex")
-        self.assertIsNone(Scenario().codex(OLD, 10).views()["codex"].answer)
+        words = "To use Codex here, create a Codex account and connect to GitHub."
+        self.assertEqual(Scenario().says(CODEX, words, 10).views()["codex"].answer.kind, "setup")
+        s = Scenario().codex(OLD, 10)
+        s.pr.comments[0].body += f"\n{words}"
+        self.assertIsNone(s.views()["codex"].answer)
+        self.assertIsNone(bots.codex_free_at([s.pr], NOW))
+
+    def test_the_latest_codex_review_of_a_shared_commit_counts(self) -> None:
+        prs = [Scenario(number=1).codex(HEAD, 60).pr, Scenario(number=2).codex(HEAD, 120).pr,
+               Scenario(number=3).says(CODEX, "You have reached your Codex usage limits for code reviews.", 90).pr]
+        self.assertIsNotNone(bots.codex_free_at(prs[1:], NOW))
+        for order in (prs, [prs[1], prs[0], prs[2]]):
+            self.assertIsNone(bots.codex_free_at(order, NOW))  # it reviewed after it refused
+        s = Scenario().codex(HEAD, 60).codex(HEAD, 120)
+        for _ in range(2):
+            self.assertEqual(s.views()["codex"].read[HEAD], ago(60))
+            s.pr.comments.reverse()
 
     def test_all_refuse_then_coderabbit_again(self) -> None:
         def refused(minutes: int) -> Scenario:
@@ -931,6 +952,15 @@ class Quota(Case):
         s.pr.comments.pop()
         self.assertIsNone(bots.coderabbit_messages_free_at([s.pr], ME, NOW))
 
+    def test_a_request_in_a_code_block_is_a_quotation(self) -> None:
+        ask = "@coderabbitai review"
+        for quoted in (f"~~~\n{ask}\n~~~", f"````\n```\n{ask}\n```\n````", f"- x\n  ```\n  {ask}\n  ```", f"```\n{ask}", f"```text\n{ask}\n```",
+                       f"~~~ a`b\n{ask}\n~~~", f"```\n~~~\n{ask}\n```", f"```\n``` x\n{ask}\n```", f"````\n```\n{ask}"):
+            self.assertFalse(BOTS["coderabbit"].asked_in(quoted), quoted)
+        for real in (f"```\nx\n```\n{ask}", f"```x```\n{ask}", f"~~~\nx\n~~~~  \n{ask}", f"``\n{ask}\n``", f"    ```\n{ask}",
+                     f"{ask}\n```\nx\n```", f"```\r\nx\r\n```\r\n{ask}"):
+            self.assertTrue(BOTS["coderabbit"].asked_in(real), real)
+
     def test_a_silent_bot_is_left_alone_everywhere(self) -> None:
         silent = Scenario("one").asks("codex", 30).views()["codex"]
         self.assertEqual(bots.down_until([silent, Scenario("two").views()["codex"]], NOW), ago(30) + timedelta(hours=2))
@@ -1047,11 +1077,12 @@ class Parsing(unittest.TestCase):
         node = copy.deepcopy(RELEASES["worldinmotion-396"])
         for c in node["commits"]["nodes"]:
             for p in c["commit"]["associatedPullRequests"]["nodes"]:
-                p["commits"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "creator": {"login": ME}}}
+                p["commits"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "createdAt": BEFORE_MERGE, "creator": {"login": ME}}}
+                p["mergedAt"] = MERGED
         # Eleven of its fifteen commits were never on a pull request of their own.
         self.assertEqual([n for o in snapshot.parse_origins(node, node["headRefOid"], ME) for n in o.reviewed_in], [397, 399, 400, 402])
         last = node["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]
-        for change in ({"merged": False}, {"mergeCommit": None}, {"mergeCommit": {"oid": OLD}}, {"headRefOid": OLD}):
+        for change in ({"merged": False}, {"mergeCommit": None}, {"mergeCommit": {"oid": OLD}}, {"headRefOid": OLD}, {"mergedAt": None}):
             changed = copy.deepcopy(node)
             changed["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0] = {**last, **change}
             self.assertEqual(snapshot.parse_origins(changed, node["headRefOid"], ME)[-1].reviewed_in, [], change)
@@ -1059,6 +1090,11 @@ class Parsing(unittest.TestCase):
             changed = copy.deepcopy(node)
             changed["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]["commits"]["nodes"][0]["commit"]["status"]["context"]["creator"] = creator
             self.assertEqual(snapshot.parse_origins(changed, node["headRefOid"], ME)[-1].reviewed_in, [])
+        # The status is the commit's: one from after the merge is about another pull request.
+        for made, counts in (("2026-12-20T10:00:01Z", False), (None, False), (MERGED, True)):
+            changed = copy.deepcopy(node)
+            changed["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]["commits"]["nodes"][0]["commit"]["status"]["context"]["createdAt"] = made
+            self.assertEqual(snapshot.parse_origins(changed, node["headRefOid"], ME)[-1].reviewed_in, [402] if counts else [], made)
         self.assertEqual(snapshot.parse_origins(node, OLD, ME), [])
         node["commits"]["totalCount"] = 101
         self.assertEqual(snapshot.parse_origins(node, node["headRefOid"], ME), [])
@@ -1304,22 +1340,31 @@ class Whole(unittest.TestCase):
             self.node["comments"]["nodes"] = [comment_node(6, login, body, NOW)]
             self.assertEqual(self.go()[0]["comment"]["id"], 6 if login == ME else 0)
 
+    def only_pending(self, why: str) -> None:
+        """No request and no comment; the status, so that an earlier success does not stay."""
+        (write,) = self.api.writes
+        self.assertEqual((write[:2], write[2]["state"]), (("POST", f"/repos/org/app/statuses/{self.head}"), "pending"))
+        self.assertTrue(write[2]["description"].startswith("No request posted: "), write)
+        self.assertIn(why, write[2]["description"])
+        self.assertLessEqual(len(write[2]["description"]), 140)
+        self.api.writes.clear()
+
     def test_overtaken_between_the_two_steps(self) -> None:
+        # An override gave the success that is there; it was taken back before this run.
+        self.node["head"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "description": "Override"}}
         ops = self.go()
         self.node["comments"]["nodes"] = [comment_node(50, ME, "@codex review", NOW)]
         self.assertEqual(self.act(ops), 0)
-        self.assertEqual(self.api.writes, [])
-        self.assertIn("somebody else just asked", self.lines[-1])
+        self.only_pending("somebody else just asked")
         self.node["headRefOid"] = "e" * 40
         self.node["comments"]["nodes"] = []
         self.act(ops)
-        self.assertEqual(self.api.writes, [])
+        self.only_pending("")
         self.node["headRefOid"] = self.head
         for changed in ({"isDraft": True}, {"state": "CLOSED"}):
             self.api.now = changed
             self.act(ops)
-            self.assertEqual(self.api.writes, [])
-            self.assertIn("it changed since", self.lines[-1])
+            self.only_pending("it changed since")
         self.api.now = {}
         passer_by = {**comment_node(53, "stranger", "@codex review", NOW), "authorAssociation": "NONE"}
         self.node["comments"]["nodes"] = [passer_by, comment_node(51, "some-app", "@codex review", NOW, "Bot"), comment_node(52, ME, "thanks", NOW)]
@@ -1337,12 +1382,12 @@ class Whole(unittest.TestCase):
         for app, new in (("coderabbit", suite("2026-12-26T12:01:00Z", None)), ("coderabbit", suite("2026-12-26T11:59:00Z", "2026-12-26T12:01:00Z")),
                          ("cubic", suite("2026-12-26T10:00:00Z", "2026-12-26T12:01:00Z"))):
             before, head[app] = head[app], new
-            self.assertEqual((self.act(ops), self.api.writes), (0, []))
-            self.assertIn("was active since the plan", self.lines[-1])
+            self.assertEqual(self.act(ops), 0)
+            self.only_pending("was active since the plan")
             head[app] = before
         self.node["comments"]["nodes"] = [comment_node(51, CODEX, "<!-- x -->", NOW, "Bot")]  # Codex has no check run
         self.act(ops)
-        self.assertEqual(self.api.writes, [])
+        self.only_pending("Codex was active")
         self.node["comments"]["nodes"] = []
         self.act(ops)
         self.assertEqual(len(self.api.writes), 3)
@@ -1352,7 +1397,7 @@ class Whole(unittest.TestCase):
             return {"nodes": [{"checkRuns": {"nodes": count * [{**CR_DONE, "status": "QUEUED", "conclusion": None, "startedAt": None, "completedAt": None}]}}]}
         head = next(c["commit"] for c in self.node["commits"]["nodes"] if c["commit"]["oid"] == self.head)
         for app in ("cubic", "coderabbit"):
-            for known, now, writes in ((0, 1, 0), (1, 2, 0), (1, 1, 3), (1, 0, 3)):
+            for known, now, writes in ((0, 1, 1), (1, 2, 1), (1, 1, 3), (1, 0, 3)):  # one: the pending status
                 head[app] = waiting(known)
                 ops = self.go()
                 self.assertTrue(ops[0]["ask"], (app, known))
@@ -1468,7 +1513,13 @@ class Whole(unittest.TestCase):
             return real(path, body)
         self.api.post = post  # type: ignore[method-assign]
         self.assertEqual(self.act([ops[0], good]), 1)
-        self.assertEqual(len(self.api.writes), 1)
+        self.assertEqual(self.api.writes.pop()[2]["description"], good["status"][1])
+        self.only_pending("GitHub gave an error")
+        with mock.patch.object(router, "_overtaken", side_effect=ApiError("GET: HTTP 502")):  # the last look itself
+            self.assertEqual(self.act([ops[0]]), 1)
+        self.only_pending("GitHub gave an error")
+        self.assertEqual(self.act([{**ops[0], "status": None}]), 1)  # what is there says pending already
+        self.assertEqual(self.api.writes, [])
 
     def test_one_bad_repository_or_pull_request(self) -> None:
         self.api.pulls[("two", 253)] = self.node
@@ -1539,7 +1590,9 @@ class Whole(unittest.TestCase):
         commits = self.release()
         self.assertEqual((self.go()[0]["status"][0], self.go()[0]["ask"]["body"]), ("pending", "@coderabbitai review"))
         for c in commits:
-            c["commit"]["associatedPullRequests"]["nodes"][0]["commits"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "creator": {"login": ME}}}
+            origin = c["commit"]["associatedPullRequests"]["nodes"][0]
+            origin["mergedAt"] = MERGED
+            origin["commits"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "createdAt": BEFORE_MERGE, "creator": {"login": ME}}}
         self.assertEqual(self.go()[0]["status"], ["success", "Exempt: a release: each commit passed bot-review on its own pull request"])
         self.assertIn("points", self.lines[-1])
 
@@ -1686,6 +1739,24 @@ class Whole(unittest.TestCase):
         ops = self.go(*names, live="all")
         self.assertEqual(sum(bool(o["ask"]) for o in ops), router.MAX_ASKS)
         self.assertIn("Waits for the next pass", ops[-1]["status"][1])
+
+    def test_one_run_keeps_to_coderabbits_messages_an_hour(self) -> None:
+        def go(sent: int, live: str = "all") -> list[str]:
+            self.api.pulls.clear()
+            old = copy.deepcopy(self.node)
+            old["number"] = 1
+            old["comments"]["nodes"] = [comment_node(100 + i, ME, "@coderabbitai help", NOW - timedelta(minutes=30)) for i in range(sent)]
+            self.api.pulls[("app", 1)] = old
+            for i in range(2, 6):
+                self.api.pulls[("app", i)] = {**self.another(i), "author": {"__typename": "User", "login": f"u{i}"}}
+            self.api.add("app", *range(1, 6))
+            return [o["ask"]["bot"] for o in self.go(live=live) if o["ask"]]
+        self.assertEqual(go(10), 5 * ["coderabbit"])
+        for sent in (18, 19, 20):
+            self.assertEqual(go(sent), (20 - sent) * ["coderabbit"] + (sent - 15) * ["cubic"], sent)
+        self.lines.clear()
+        self.assertEqual(go(19, live=""), [])  # only logged: takes none of them
+        self.assertEqual(sum("would post: @coderabbitai" in x for x in self.lines), 5)
 
     def test_repositories_that_are_not_live_take_no_turn(self) -> None:
         names = [f"r{i}" for i in range(router.MAX_ASKS)] + ["app"]

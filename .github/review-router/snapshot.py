@@ -120,8 +120,8 @@ ORIGINS = """
 query($owner: String!, $name: String!, $number: Int!) {
   COST repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid
     commits(first: 100) { totalCount nodes { commit { oid parents(first: 5) { nodes { oid } }
-      associatedPullRequests(first: 5) { nodes { number merged headRefOid mergeCommit { oid }
-        commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state creator { login } } } } } } } }
+      associatedPullRequests(first: 5) { nodes { number merged mergedAt headRefOid mergeCommit { oid }
+        commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state createdAt creator { login } } } } } } } }
     } } }
   } }
 }
@@ -423,7 +423,8 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
 
 def parse_origins(node: dict[str, Any], head: str, account: str) -> list[Origin]:
     """Empty when there are too many commits to read at once, or the head has moved. A
-    `bot-review` counts when `account`, the router's, set it."""
+    `bot-review` counts when `account`, the router's, set it, and before the merge: a later one
+    is another pull request's with the same head."""
     block = node["commits"]
     if node["headRefOid"] != head or block["totalCount"] > len(block["nodes"]):
         return []
@@ -433,7 +434,9 @@ def parse_origins(node: dict[str, Any], head: str, account: str) -> list[Origin]
         for p in _nodes(c.get("associatedPullRequests")):
             marks = [(x["commit"].get("status") or {}).get("context") or {}
                      for x in _nodes(p.get("commits")) if x["commit"]["oid"] == p["headRefOid"]]
-            passed = [(m.get("state"), (m.get("creator") or {}).get("login")) for m in marks] == [("SUCCESS", account)]
+            merged = when(p.get("mergedAt"))
+            passed = [(m.get("state"), (m.get("creator") or {}).get("login")) for m in marks] == [("SUCCESS", account)] and all(
+                merged and (at := when(m.get("createdAt"))) and at <= merged for m in marks)
             if p.get("merged") and (p.get("mergeCommit") or {}).get("oid") == c["oid"] and passed:
                 reviewed.append(p["number"])
         out.append(Origin(Commit(c["oid"], [p["oid"] for p in _nodes(c.get("parents"))], ""), reviewed))

@@ -34,7 +34,21 @@ SILENT = timedelta(minutes=10)
 # whole organization. The rest is left for people.
 CODERABBIT_MESSAGES = 20
 HOUR = timedelta(hours=1)
-FENCED = re.compile(r"^```.*?^```", re.S | re.M)  # a request in a code block is a quotation
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+
+
+def unfenced(text: str) -> str:
+    """The lines outside fenced code blocks, by Markdown's rules: a request in one is a quotation."""
+    out, fence = [], ""
+    for line in text.splitlines():
+        m = FENCE.fullmatch(line)
+        if not fence and m and not (m[1][0] == "`" and "`" in m[2]):
+            fence = m[1]
+        elif not fence:
+            out.append(line)
+        elif m and m[1][0] == fence[0] and len(m[1]) >= len(fence) and not m[2].strip():
+            fence = ""
+    return "\n".join(out)
 
 
 @dataclass(frozen=True)
@@ -50,7 +64,7 @@ class Bot:
     incremental: bool = True  # after its first review it reads only the new commits
 
     def asked_in(self, body: str) -> bool:
-        return self.trigger.search(FENCED.sub("", body)) is not None
+        return self.trigger.search(unfenced(body)) is not None
 
 
 BOTS = {b.key: b for b in (
@@ -215,7 +229,7 @@ def _codex(v: View, pr: PullRequest, answers: list[Answer], now: datetime) -> No
         except (ValueError, KeyError, TypeError):
             continue
         if status == "completed" and isinstance(commit, str):
-            v.read[commit] = c.changed
+            v.read[commit] = max(c.changed, v.read.get(commit, c.changed))
         elif status in CODEX_RUNNING:
             if now - c.changed < v.bot.slowest:
                 v.busy_since = c.changed
@@ -289,14 +303,23 @@ def coderabbit_free_at(prs: list[PullRequest], now: datetime) -> dict[tuple[str,
     return free
 
 
+def coderabbit_messages(prs: list[PullRequest], account: str, now: datetime) -> list[datetime]:
+    """When the account sent CodeRabbit each message of the last hour, anywhere."""
+    return sorted(c.created for pr in prs for c in pr.comments
+                  if c.author == account and "@coderabbitai" in c.body and now - c.created < HOUR)
+
+
+def messages_full_until(sent: list[datetime]) -> datetime | None:
+    """When there is room for one more, if the router's part of the hour is used up."""
+    return sent[-CODERABBIT_MESSAGES] + HOUR if len(sent) >= CODERABBIT_MESSAGES else None
+
+
 def coderabbit_messages_free_at(prs: list[PullRequest], account: str, now: datetime) -> datetime | None:
     """When the account may send CodeRabbit another message, anywhere: None for now."""
     until = [datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
              for pr in prs for c in _own(pr, CODERABBIT) if (m := CHAT_LIMIT.search(c.body))]
-    sent = sorted(c.created for pr in prs for c in pr.comments
-                  if c.author == account and "@coderabbitai" in c.body and now - c.created < HOUR)
-    if len(sent) >= CODERABBIT_MESSAGES:
-        until.append(sent[-CODERABBIT_MESSAGES] + HOUR)
+    if full := messages_full_until(coderabbit_messages(prs, account, now)):
+        until.append(full)
     later = [t for t in until if t > now]
     return max(later) if later else None
 

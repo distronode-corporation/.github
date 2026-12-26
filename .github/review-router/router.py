@@ -267,7 +267,8 @@ class Pass:
                 self.out(f"::error::Codex {codex[1].why}: requests to it do nothing until that is fixed")
         busy = {(pr.repo, pr.author): pr.where for pr in prs
                 if views[pr.where]["coderabbit"].busy_since or views[pr.where]["coderabbit"].waiting}
-        return {"free_at": free, "coderabbit": bots.coderabbit_free_at(prs, now), "busy": busy}
+        return {"free_at": free, "coderabbit": bots.coderabbit_free_at(prs, now), "busy": busy,
+                "sent": bots.coderabbit_messages(prs, account, now)}
 
     def run(self) -> None:
         views = {pr.where: {k: bots.read(b, pr, self.config.account, self.now) for k, b in BOTS.items()}
@@ -295,6 +296,9 @@ class Pass:
             self.asks += 1
             if d.ask.bot.key == "coderabbit":
                 common["busy"][(pr.repo, pr.author)] = pr.where
+                common["sent"].append(self.now)
+                if until := bots.messages_full_until(common["sent"]):
+                    common["free_at"]["coderabbit"] = (until, "takes no more messages this hour")
         self.decided[(pr.repo, pr.number)] = (pr, d, None)
         self.out(f"{'' if live else '[log only] '}{pr.where} {pr.head[:7]}: {d.state}: {d.why}"
                  + (f" [would post: {d.ask.body}]" if d.ask and not live else f" [posts: {d.ask.body}]" if d.ask else ""))
@@ -446,21 +450,34 @@ def expiry(api: Api, owner: str, now: datetime, out: Callable[[str], None] = pri
     return 1 if left <= EXPIRY_ERROR else 0
 
 
+def _request(api: Api, read: Api, owner: str, op: dict[str, Any], out: Callable[[str], None]) -> tuple[str, int]:
+    """Asks the bot, unless that is no longer right. Returns why it did not, and 1 for a fault."""
+    where, comment = f"{op['repo']}#{op['number']}", op["comment"]
+    try:
+        if why := _overtaken(read, owner, op):
+            out(f"{where}: no request posted: {why}")
+            return why, 0
+        posted = api.post(f"/repos/{owner}/{op['repo']}/issues/{op['number']}/comments", {"body": op["ask"]["body"]}) or {}
+    except ApiError as e:
+        out(f"::error::{where}: {e}")
+        return "GitHub gave an error", 1
+    out(f"{where}: posted {op['ask']['body']!r}")
+    asked = comment["asked"] + [{"bot": op["ask"]["bot"], "id": posted.get("id"), "head": op["head"]}]
+    mark = json.dumps({"asked": asked[-20:], "head": op["head"]}, separators=(",", ":"), sort_keys=True)
+    comment["body"] = MARKER.sub(lambda _: f"<!-- review-router:v1 {mark} -->", comment["body"], count=1)
+    return "", 0
+
+
 def _carry_out(api: Api, read: Api, owner: str, op: dict[str, Any], run_url: str, out: Callable[[str], None]) -> int:
     where, base = f"{op['repo']}#{op['number']}", f"/repos/{owner}/{op['repo']}"
+    status, comment, failed = op["status"], op["comment"], 0
+    if op["ask"]:
+        no, failed = _request(api, read, owner, op, out)
+        if no:  # the status is written all the same: an earlier success must not stay
+            status, comment = status and ["pending", plain(f"No request posted: {no}", 140)], None
     try:
-        comment = op["comment"]
-        if op["ask"]:
-            if why := _overtaken(read, owner, op):
-                out(f"{where}: no request posted: {why}")
-                return 0
-            posted = api.post(f"{base}/issues/{op['number']}/comments", {"body": op["ask"]["body"]}) or {}
-            out(f"{where}: posted {op['ask']['body']!r}")
-            asked = comment["asked"] + [{"bot": op["ask"]["bot"], "id": posted.get("id"), "head": op["head"]}]
-            mark = json.dumps({"asked": asked[-20:], "head": op["head"]}, separators=(",", ":"), sort_keys=True)
-            comment["body"] = MARKER.sub(lambda _: f"<!-- review-router:v1 {mark} -->", comment["body"], count=1)
-        if op["status"]:
-            state, why = op["status"]
+        if status:
+            state, why = status
             body = {"state": state, "context": CONTEXT, "description": why}
             api.post(f"{base}/statuses/{op['head']}", {**body, "target_url": run_url} if run_url else body)
             out(f"{where} {op['head'][:7]}: {CONTEXT} is {state}")
@@ -472,7 +489,7 @@ def _carry_out(api: Api, read: Api, owner: str, op: dict[str, Any], run_url: str
     except ApiError as e:
         out(f"::error::{where}: {e}")
         return 1
-    return 0
+    return failed
 
 
 def _again(read: Api, config: Config, repo: str, passed: list[dict[str, Any]], git: Merges, out: Callable[[str], None],

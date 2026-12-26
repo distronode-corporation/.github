@@ -39,9 +39,11 @@ What the bots find does not change the status: the open threads are `review-thre
 
 - **Never two bots.** Any unanswered request holds the router back, whoever posted it: the
   router, a person with a role in the organization, or another tool. So does a bot's own
-  running check. Just before a request it looks at the pull request again: after a push,
-  somebody's request, or a bot that queued a check, began, answered or wrote since, it
-  posts nothing.
+  running check. A request in a fenced code block is a quotation and does not count. Just
+  before a request it looks at the pull request again: after a push, somebody's request, or
+  a bot that queued a check, began, answered or wrote since, it posts no request, and the
+  status says why. GitHub has no lock for this, so a request that somebody else posts in the
+  very same second can still bring a second bot.
 - **A success is decided twice.** The successes are written last. Right before, the
   repository is read again and decided again by the same code, and a success is written
   only when this second look gives it for the same commit. If not, the commit gets what the
@@ -77,9 +79,9 @@ What the bots find does not change the status: the open threads are `review-thre
 - Dependabot's pull requests, while every commit is Dependabot's own, signed by GitHub, or
   a merge that adds nothing (the rule for merges above).
 - A `release/*` branch into the default branch, if every commit in it is the merge of
-  another pull request whose own head has a `bot-review` success set by the router's
-  account, or a merge that adds nothing. Any other commit gets the whole release a normal
-  review.
+  another pull request whose own head had a `bot-review` success, set by the router's
+  account, when it was merged, or a merge that adds nothing. Any other commit gets the
+  whole release a normal review.
 - A new version of the organization's own text check: one line in one file, the same `uses:`
   line with another full commit id, which is on this repository's default branch and ahead
   of the old one. If that cannot be checked, the pull request is reviewed.
@@ -140,7 +142,8 @@ No verdict is ever taken from the marker.
 - No sign of a bot within 10 minutes of a request counts as no answer (the slowest first
   sign was 26 seconds). It is then left alone for 2 hours everywhere, unless it is seen.
 - A limit one pull request ran into holds for all that share it, merged ones included.
-- CodeRabbit takes 25 messages an hour from one account; the router stops at 20.
+- CodeRabbit takes 25 messages an hour from one account; the router stops at 20, those of
+  the same run included.
 - At most 6 requests per run, in the live repositories.
 - Up to 60 pull requests over all repositories, every one is read in every run. When there
   are more, a run reads those in a merge queue, up to 20 in turn, and then the ones that
@@ -169,23 +172,14 @@ not set up for the account that asks, the run logs an error.
 | `REVIEW_ROUTER_LARGE_LINES` | Above this many changed lines a pull request is Codex's alone; default 1000, `0` for no such rule |
 | `REVIEW_ROUTER_PATIENCE_MINUTES` | A bot that is free again within this many minutes is waited for, instead of asking a later one; default 0 |
 | `REVIEW_ROUTER_ACCOUNT` | The account the write token belongs to; default `distronode-com` |
-| `REVIEW_ROUTER_TOKEN` (secret of the environment `review-router`) | The write token. Without it a run only logs; it does not fail |
 | `dry_run` (workflow_dispatch input, on by default) | The whole run only logs |
 
-## Tokens
+## Reading and writing
 
-Reading uses the job's own `GITHUB_TOKEN`: all of it is public data, and a fine-grained
-token cannot read check runs. Writing uses `REVIEW_ROUTER_TOKEN`, a fine-grained personal
-access token, because the bots take requests from a person's account and not from an app. Only
-the last step gets it (a test pins that). It is a secret of the environment `review-router`,
-which is for the branch `main` alone. It needs exactly this, on the repositories in
-`repos.txt`:
-
-| Permission | Why |
-| --- | --- |
-| Pull requests: write | The two kinds of comment |
-| Commit statuses: write | `bot-review` |
-| Metadata: read | Always included |
+Reading uses the job's own `GITHUB_TOKEN`: all of it is public data. Writing uses a separate
+token of a person's account, because the bots take requests from a person and not from an
+app. Only the last step gets it (a test pins that). Without it a run only logs; it does not
+fail.
 
 The token has an end date. Each live run reads it: a warning from 14 days before, and a
 failed run from 7 days before, after its writes. Without a token that step is skipped.

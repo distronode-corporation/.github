@@ -190,7 +190,8 @@ def ci(pr: PullRequest, facts: Facts) -> str:
     GitHub does not say which app set it, so it stands for a check of an app that has no
     check run of that name."""
     newest: dict[tuple[str, int | None], str] = {}
-    for c in sorted(pr.checks, key=lambda c: (c.at is not None, c.at or facts.now)):
+    # One that runs and names no time yet was made last.
+    for c in sorted(pr.checks, key=lambda c: (c.at is None and c.state == "running", c.at is not None, c.at or facts.now)):
         newest[(c.name, c.app)] = c.state
     if pr.base == pr.default_branch and facts.required:
         wanted = [(name, app) for name, app in facts.required if name not in NOT_CI]
