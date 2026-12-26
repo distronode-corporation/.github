@@ -73,6 +73,11 @@ This repository's own workflows:
 - [queue-watcher-selfcheck.yml](.github/workflows/queue-watcher-selfcheck.yml): weekly,
   checks that the queue watcher is still running and still covers the right repositories,
   and opens an issue here when it is not.
+- [review-router.yml](.github/workflows/review-router.yml): every 5 minutes, gets one AI
+  review bot to read the latest code of each open pull request, moves to the next bot when
+  one is out of reviews, and reports it as the `bot-review` commit status. It only logs
+  until the organization turns it on; details in
+  [.github/review-router/README.md](.github/review-router/README.md).
 - [public-hygiene-sweep.yml](.github/workflows/public-hygiene-sweep.yml): weekly, the same
   rules as the public hygiene check over the last eight days of text, and the earlier
   revisions of recent issues and pull requests, in every public repository that is not

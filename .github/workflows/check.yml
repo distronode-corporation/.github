@@ -11,6 +11,7 @@ name: Check
 #   (`.github/review-threads/`), which every repository calls.
 # - `queue-watcher-tests`: the unit tests of the merge queue watcher
 #   (`.github/queue-watcher/`).
+# - `review-router-tests`: the unit tests of the review router (`.github/review-router/`).
 # - `caller-pin-current`: this repository's own caller pins the newest v* release tag on
 #   the base branch (on a pull request), or the checker in this tree (on main).
 #
@@ -188,3 +189,15 @@ jobs:
 
       - name: Unit tests
         run: python3 -I -B -m unittest discover -v -s .github/queue-watcher -t .github/queue-watcher
+
+  review-router-tests:
+    name: review-router-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Unit tests
+        run: python3 -I -B -m unittest discover -v -s .github/review-router -t .github/review-router
