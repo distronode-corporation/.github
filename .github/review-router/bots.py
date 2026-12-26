@@ -135,9 +135,9 @@ def signs(login: str, runs: list[Run], comments: list[Comment]) -> list[datetime
         t for c in comments if c.bot and c.author == login for t in (c.created, c.changed)]
 
 
-def unstarted(runs: list[Run], head: str) -> int:
-    """A bot's check runs on the head that wait and name no time yet: `signs` has none of them."""
-    return sum(r.commit == head and r.status != "COMPLETED" and r.started is None for r in runs)
+def run_ids(runs: list[Run], head: str) -> list[int]:
+    """A bot's check runs on the head. One that waits names no time yet, so `signs` has none of it."""
+    return sorted(r.id for r in runs if r.commit == head)
 
 
 def wait_quoted(text: str) -> timedelta | None:

@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from typing import Any, Callable, Iterable
+from urllib.parse import quote
 
 from github import Api, ApiError
 from ignored import Rules, coderabbit_rules, cubic_rules
@@ -80,7 +81,7 @@ CHECK_FIELDS = """pageInfo { hasNextPage endCursor }
       ... on CheckRun { name status conclusion startedAt checkSuite { app { databaseId } } }
       ... on StatusContext { context state createdAt } }"""
 RUN_FIELDS = """nodes { checkRuns(first: 20, filterBy: {checkType: ALL}) { nodes {
-      name status conclusion startedAt completedAt title summary detailsUrl } } }"""
+      databaseId name status conclusion startedAt completedAt title summary detailsUrl } } }"""
 
 PR_FRAGMENT = """
 fragment P on PullRequest {
@@ -107,7 +108,7 @@ fragment P on PullRequest {
   } } }
   head: commits(last: 1) { nodes { commit { oid
     checkSuites(first: 100) { nodes { createdAt } }
-    status { context(name: "bot-review") { state description } }
+    status { context(name: "bot-review") { state description targetUrl } }
     statusCheckRollup { contexts(first: 100) { CHECKS } }
   } } }
 }
@@ -120,8 +121,8 @@ ORIGINS = """
 query($owner: String!, $name: String!, $number: Int!) {
   COST repository(owner: $owner, name: $name) { pullRequest(number: $number) { headRefOid
     commits(first: 100) { totalCount nodes { commit { oid parents(first: 5) { nodes { oid } }
-      associatedPullRequests(first: 5) { nodes { number merged mergedAt headRefOid mergeCommit { oid }
-        commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state createdAt creator { login } } } } } } } }
+      associatedPullRequests(first: 5) { nodes { number merged mergedAt baseRefName headRefOid mergeCommit { oid }
+        commits(last: 1) { nodes { commit { oid status { context(name: "bot-review") { state createdAt targetUrl creator { login } } } } } } } }
     } } }
   } }
 }
@@ -166,6 +167,7 @@ class Run:
     url: str
     started: datetime | None
     completed: datetime | None
+    id: int = 0
 
 
 @dataclass
@@ -252,6 +254,7 @@ class PullRequest:
     runs: dict[str, list[Run]] = field(default_factory=dict)  # by app login
     checks: list[Check] = field(default_factory=list)
     status: tuple[str, str] | None = None  # the `bot-review` status on the head
+    status_for: str = ""  # its `stamp`
 
     @property
     def where(self) -> str:
@@ -335,7 +338,7 @@ def parse_runs(commit: str, suites: dict[str, Any] | None) -> list[Run]:
     return [
         Run(commit=commit, status=r.get("status") or "", conclusion=r.get("conclusion") or "",
             title=r.get("title") or "", summary=r.get("summary") or "", url=r.get("detailsUrl") or "",
-            started=when(r.get("startedAt")), completed=when(r.get("completedAt")))
+            started=when(r.get("startedAt")), completed=when(r.get("completedAt")), id=r.get("databaseId") or 0)
         for s in _nodes(suites) for r in _nodes(s.get("checkRuns"))
     ]
 
@@ -418,13 +421,20 @@ def parse_pr(repo: str, default_branch: str, node: dict[str, Any], now: datetime
         files=files, renamed=any(f.get("changeType") in ("RENAMED", "COPIED") for f in _nodes(node.get("files"))),
         commits=commits, all_commits=(node.get("commits") or {}).get("totalCount", len(commits)) <= len(commits),
         runs=runs, checks=parse_checks(_nodes(rollup.get("contexts"))),
-        status=(status["state"].lower(), status.get("description") or "") if status else None)
+        status=(status["state"].lower(), status.get("description") or "") if status else None,
+        status_for=((status or {}).get("targetUrl") or "").partition("#")[2])
 
 
-def parse_origins(node: dict[str, Any], head: str, account: str) -> list[Origin]:
-    """Empty when there are too many commits to read at once, or the head has moved. A
-    `bot-review` counts when `account`, the router's, set it, and before the merge: a later one
-    is another pull request's with the same head."""
+def stamp(prs: Iterable[tuple[int, str]]) -> str:
+    """The pull requests and base branches a success is for. A status belongs to a commit,
+    which others can share, so the router puts this at the end of the status's link."""
+    return ",".join(f"{number}@{quote(base)}" for number, base in sorted(prs))
+
+
+def parse_origins(node: dict[str, Any], head: str, account: str, history: Callable[[str], list[dict[str, Any]]]) -> list[Origin]:
+    """Empty when there are too many commits to read at once, or the head has moved. What
+    counts is the `bot-review` that was there at the merge: `account`, the router's, set it,
+    for this pull request into this base branch. `history` lists a commit's statuses."""
     block = node["commits"]
     if node["headRefOid"] != head or block["totalCount"] > len(block["nodes"]):
         return []
@@ -432,12 +442,17 @@ def parse_origins(node: dict[str, Any], head: str, account: str) -> list[Origin]
     for c in (x["commit"] for x in _nodes(block)):
         reviewed = []
         for p in _nodes(c.get("associatedPullRequests")):
-            marks = [(x["commit"].get("status") or {}).get("context") or {}
-                     for x in _nodes(p.get("commits")) if x["commit"]["oid"] == p["headRefOid"]]
-            merged = when(p.get("mergedAt"))
-            passed = [(m.get("state"), (m.get("creator") or {}).get("login")) for m in marks] == [("SUCCESS", account)] and all(
-                merged and (at := when(m.get("createdAt"))) and at <= merged for m in marks)
-            if p.get("merged") and (p.get("mergeCommit") or {}).get("oid") == c["oid"] and passed:
+            merged, sha = when(p.get("mergedAt")), p["headRefOid"]
+            if not p.get("merged") or not merged or (p.get("mergeCommit") or {}).get("oid") != c["oid"]:
+                continue
+            mark = next(((x["commit"].get("status") or {}).get("context") or {} for x in _nodes(p.get("commits")) if x["commit"]["oid"] == sha), {})
+            at = when(mark.get("createdAt"))
+            if at and at > merged:  # replaced since, for another pull request
+                old = [(t, h["id"], h) for h in history(sha) if h.get("context") == "bot-review" and (t := when(h.get("created_at"))) and t <= merged]
+                at, _, h = max(old, key=lambda x: x[:2], default=(None, 0, {}))
+                mark = {"state": (h.get("state") or "").upper(), "creator": h.get("creator"), "targetUrl": h.get("target_url")}
+            names = (mark.get("targetUrl") or "").partition("#")[2].split(",")
+            if at and mark.get("state") == "SUCCESS" and (mark.get("creator") or {}).get("login") == account and stamp([(p["number"], p["baseRefName"])]) in names:
                 reviewed.append(p["number"])
         out.append(Origin(Commit(c["oid"], [p["oid"] for p in _nodes(c.get("parents"))], ""), reviewed))
     return out

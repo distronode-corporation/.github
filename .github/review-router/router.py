@@ -45,10 +45,12 @@ from decide import Decision, Facts, clock, decide
 from github import Api, ApiError, Http
 from merges import Merges, Unknown
 from snapshot import (CODERABBIT, COMMENT_FIELDS, CONTEXT, CUBIC, EDITORS, ORIGINS, RUN_FIELDS, Origin, PullRequest, Reader, Repo, Review,
-                      Snapshot, choose, parse_comments, parse_origins, parse_runs, plain, when, with_same_head)
+                      Snapshot, choose, parse_comments, parse_origins, parse_runs, plain, stamp, when, with_same_head)
 
 # Requests per pass, in the live repositories; the rest wait for the next one.
 MAX_ASKS = 6
+# Each takes a second or two. The job has 5 minutes.
+SECOND_LOOKS = timedelta(minutes=2)
 # The write token's end: an error, so the run is red, while there is still a week to renew it.
 EXPIRY_WARNING, EXPIRY_ERROR = timedelta(days=14), timedelta(days=7)
 # What the plan hands to `act` of its environment, for the same decisions again.
@@ -217,7 +219,11 @@ class Pass:
 
     def _origins(self, pr: PullRequest) -> list[Origin]:
         data = self._ask(ORIGINS, owner=self.config.owner, name=pr.repo, number=pr.number)
-        return parse_origins(data["repository"]["pullRequest"], pr.head, self.config.account)
+
+        def history(sha: str) -> list[dict[str, Any]]:
+            self.compares += 1
+            return self.api.get(f"/repos/{self.config.owner}/{pr.repo}/commits/{sha}/statuses?per_page=100") or []
+        return parse_origins(data["repository"]["pullRequest"], pr.head, self.config.account, history)
 
     def _editors(self, review: Review) -> list[str] | None:
         edits = (self._ask(EDITORS, id=review.id).get("node") or {}).get("userContentEdits") or {}
@@ -318,7 +324,7 @@ class Pass:
             "kind": "pull", "repo": pr.repo, "number": pr.number, "head": pr.head, "status": None,
             "ask": {"bot": d.ask.bot.key, "body": d.ask.body, "after": max((c.id for c in pr.comments), default=0), "account": self.config.account,
                     "signs": {k: max(v.signs).isoformat() for k, v in views.items() if v.signs},
-                    "unstarted": {k: bots.unstarted(pr.runs.get(v.bot.login, []), pr.head) for k, v in views.items()}} if d.ask else None,
+                    "runs": {k: bots.run_ids(pr.runs.get(v.bot.login, []), pr.head) for k, v in views.items()}} if d.ask else None,
             "comment": {"id": own.id if own else 0, "body": body, "asked": asked}
             if wants_comment and (d.ask or own is None or own.body.strip() != body.strip()) else None}
         self.plan.append(op)
@@ -339,8 +345,9 @@ class Pass:
                 state, why = "pending", f"#{unread[head]}, with the same commit, could not be read"
             if (state, why) != (d.state, d.why):
                 self.out(f"    {repo.name} {head[:7]}: {state}: {why}")
-            if op and pr.status != (state, why):
-                op["status"] = [state, why]
+            names = stamp((x.number, x.base) for x, _, _ in same) if state == "success" else ""
+            if op and (pr.status != (state, why) or (names and pr.status_for != names)):
+                op["status"], op["for"] = [state, why], names
 
     def _queue(self, repo: Repo) -> None:
         """A merge group is a new commit that no bot reads. It passes when every pull request
@@ -421,7 +428,7 @@ def _overtaken(api: Api, owner: str, op: dict[str, Any]) -> str:
     for b in BOTS.values():
         mine = runs.get(b.login, [])
         seen, known = bots.signs(b.login, mine, comments), when(op["ask"]["signs"].get(b.key))
-        if (seen and (known is None or max(seen) > known)) or bots.unstarted(mine, op["head"]) > op["ask"]["unstarted"].get(b.key, 0):
+        if (seen and (known is None or max(seen) > known)) or set(bots.run_ids(mine, op["head"])) - set(op["ask"]["runs"].get(b.key, [])):
             return f"{b.name} was active since the plan"
     return ""
 
@@ -479,7 +486,8 @@ def _carry_out(api: Api, read: Api, owner: str, op: dict[str, Any], run_url: str
         if status:
             state, why = status
             body = {"state": state, "context": CONTEXT, "description": why}
-            api.post(f"{base}/statuses/{op['head']}", {**body, "target_url": run_url} if run_url else body)
+            link = f"{run_url}#{op['for']}" if state == "success" and op.get("for") else run_url
+            api.post(f"{base}/statuses/{op['head']}", {**body, "target_url": link} if run_url else body)
             out(f"{where} {op['head'][:7]}: {CONTEXT} is {state}")
         if comment:
             if comment["id"]:
@@ -492,18 +500,20 @@ def _carry_out(api: Api, read: Api, owner: str, op: dict[str, Any], run_url: str
     return failed
 
 
-def _again(read: Api, config: Config, repo: str, passed: list[dict[str, Any]], git: Merges, out: Callable[[str], None],
+def _again(read: Api, config: Config, op: dict[str, Any], git: Merges, out: Callable[[str], None],
            now: Callable[[], datetime]) -> tuple[int, list[dict[str, Any]]]:
-    """What a fresh pass makes of the commits that `passed` in the plan. It reads their pull
-    requests, the others with the same head, and for a merge group the whole queue. It is
-    the same code as the plan's, and asks no bot."""
-    numbers, groups = {op["number"] for op in passed if op["kind"] == "pull"}, any(op["kind"] == "group" for op in passed)
+    """What a fresh pass makes of one commit that passed in the plan. It reads its pull
+    request, the others with the same head, and for a merge group the queue up to it. It is
+    the same code as the plan's, and asks no bot. What cannot be read again is pending."""
+    repo, number, head, group = op["repo"], op["number"], op["head"], op["kind"] == "group"
+    unsure = [{**op, "status": ["pending", "Could not be read again: the next run decides"], "comment": None}]
 
     def pick(snap: Snapshot) -> None:
         for r in snap.repos:
-            r.queue = r.queue if groups and r.name == repo else []
+            last = max((e.position for e in r.queue if group and r.name == repo and e.commit == head), default=None)
+            r.queue = [e for e in r.queue if last is not None and e.position <= last]
             if r.name == repo:
-                r.wanted = with_same_head(r, numbers | (r.queued if groups else set()))
+                r.wanted = with_same_head(r, {e.number for e in r.queue} if group else {number})
 
     def say(line: str) -> None:
         out(line if line.startswith("::") else f"    second look: {line.strip()}")
@@ -511,38 +521,44 @@ def _again(read: Api, config: Config, repo: str, passed: list[dict[str, Any]], g
     try:
         snap = Reader(read, config.owner, now).read(list(dict.fromkeys([repo, ".github"])), pick)  # .github: its default branch, for `_only_a_bump`
     except ApiError as e:
-        out(f"::error::{repo}: no success written, it could not be read again: {e}")
-        return 1, []
+        out(f"::error::{repo}#{number}: no success written, it could not be read again: {e}")
+        return 1, unsure
     p = Pass(read, config, snap, now(), git, say, may_ask=False)
     p.run()
     for error in snap.errors:
         out(f"::error::{plain(error)}")
-    heads = {op["head"] for op in passed}
-    ops = [op if op["kind"] == "group" or op["number"] in numbers else {**op, "comment": None} for op in p.plan if op["head"] in heads]
-    for op in passed:
-        if not any(x["head"] == op["head"] and x["status"] and x["status"][0] == "success" for x in ops):
-            out(f"{repo}#{op['number']} {op['head'][:7]}: no success written: the second look did not find one to write")
+    ops = [x if group or x["number"] == number else {**x, "comment": None} for x in p.plan if x["head"] == head]
+    found = next((r for r in snap.repos if r.name == repo), None)
+    if found is None or (not group and not ops and found.heads.get(number) == head and (repo, number) not in p.decided):
+        ops = unsure
+    if not any(x["status"] and x["status"][0] == "success" for x in ops):
+        out(f"{repo}#{number} {head[:7]}: no success written: the second look did not find one to write")
     return (1 if snap.errors else 0), ops
 
 
 def act(api: Api, read: Api, made: dict[str, Any], run_url: str, out: Callable[[str], None] = print,
         now: Callable[[], datetime] = utcnow) -> int:
-    """Carries a plan out. A success comes last, and only as a second look finds it: what it
-    rests on can be taken back at any time. `api` only writes, `read` only reads."""
+    """Carries a plan out. A success comes last, and only as a second look finds it, one at a
+    time: what it rests on can be taken back at any time. `api` only writes, `read` only reads."""
     ops, config = made["ops"], Config.from_env(made["env"], made["repos"])
     if not all(re.fullmatch(r"[\w.-]+", op["repo"]) and ".." not in op["repo"] and SHA.fullmatch(op["head"]) for op in ops):
         raise ValueError("the plan is not one of the router's")
-    failed, passed = 0, {}  # type: tuple[int, dict[str, list[dict[str, Any]]]]
+    failed, passed = 0, []  # type: tuple[int, list[dict[str, Any]]]
     for op in ops:
         if op["status"] and op["status"][0] == "success":
-            passed.setdefault(op["repo"], []).append(op)
+            passed.append(op)
         else:
             failed += _carry_out(api, read, config.owner, op, run_url, out)
     # What the plan found out about merges, and no time for more.
     git = Merges("", {(repo, commit): files for repo, commit, files in made["merges"]}, seconds=0)
-    for repo, found in passed.items():
-        bad, fresh = _again(read, config, repo, found, git, out, now)
-        failed += bad + sum(_carry_out(api, read, config.owner, op, run_url, out) for op in fresh)
+    passed.sort(key=lambda op: op["kind"] != "group")  # those are what somebody waits for
+    start = now()
+    for i, op in enumerate(passed):
+        if now() - start > SECOND_LOOKS:
+            out(f"{len(passed) - i} successes wait for the next run: no time for more second looks")
+            break
+        bad, fresh = _again(read, config, op, git, out, now)
+        failed += bad + sum(_carry_out(api, read, config.owner, x, run_url, out) for x in fresh)
     return 1 if failed else 0
 
 

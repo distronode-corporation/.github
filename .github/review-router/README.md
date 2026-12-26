@@ -44,10 +44,12 @@ What the bots find does not change the status: the open threads are `review-thre
   a bot that queued a check, began, answered or wrote since, it posts no request, and the
   status says why. GitHub has no lock for this, so a request that somebody else posts in the
   very same second can still bring a second bot.
-- **A success is decided twice.** The successes are written last. Right before, the
-  repository is read again and decided again by the same code, and a success is written
-  only when this second look gives it for the same commit. If not, the commit gets what the
-  second look says. It asks no bot, and uses what git said about merges in the first look.
+- **A success is decided twice.** The successes are written last, one at a time. Right
+  before each, its pull request, or for a merge group the queue up to it, is read again and
+  decided again by the same code. A success is written only when this second look gives it
+  for the same commit. If not, the commit gets what the second look says, and `pending` when
+  it cannot be read again. It asks no bot, and uses what git said about merges in the first
+  look. After 2 minutes of second looks the rest waits for the next run.
 - **Large pull requests** are Codex's alone: more than 1,000 changed lines (added and
   removed), without lock files and generated files, which is what CodeRabbit's list of
   ignored files is. If the files are too many to read, every line counts. CodeRabbit and
@@ -67,7 +69,8 @@ What the bots find does not change the status: the open threads are `review-thre
   clear answer about get a review. cubic does not read a merge commit, so that review is
   another bot's.
 - **Two pull requests with the same head** share one status, since a status belongs to a
-  commit: `success` when both pass, or else what the other one waits for.
+  commit: `success` when both pass, or else what the other one waits for. A success names
+  the pull requests and base branches it is for, at the end of its link.
 - **CI checks** are the ones the default branch requires. A check that belongs to an app is
   that app's check run; a commit status of the same name counts when the app has none.
   Release branches require no CI checks, so there every check on the head must be green.
@@ -79,9 +82,10 @@ What the bots find does not change the status: the open threads are `review-thre
 - Dependabot's pull requests, while every commit is Dependabot's own, signed by GitHub, or
   a merge that adds nothing (the rule for merges above).
 - A `release/*` branch into the default branch, if every commit in it is the merge of
-  another pull request whose own head had a `bot-review` success, set by the router's
-  account, when it was merged, or a merge that adds nothing. Any other commit gets the
-  whole release a normal review.
+  another pull request that had a `bot-review` success when it was merged, or a merge that
+  adds nothing. The success has to be from the router's account and to name that pull
+  request and its base branch. When the status changed after the merge, the commit's
+  history says what it was. Any other commit gets the whole release a normal review.
 - A new version of the organization's own text check: one line in one file, the same `uses:`
   line with another full commit id, which is on this repository's default branch and ahead
   of the old one. If that cannot be checked, the pull request is reviewed.
@@ -152,7 +156,7 @@ No verdict is ever taken from the marker.
   its status and gets no request. Closed ones that changed in the last 2 hours are read
   too, for what the bots said there: at most 10 when there are more than 60 in all.
 - 1,000 open pull requests of a repository are listed, the last changed first. More than
-  that fails the run, after its writes.
+  that fails the run, after its writes, and the ones left out get no status.
 
 A replay of the real pull requests since 7 December 2026 gives about 9 Codex reviews a day
 with all three bots in use, and about 22 (52 on the worst day) while cubic is out of lines
@@ -185,11 +189,11 @@ The token has an end date. Each live run reads it: a warning from 14 days before
 failed run from 7 days before, after its writes. Without a token that step is skipped.
 
 With 27 open pull requests a run cost 26 GraphQL points in 12 requests, about 300 points an
-hour, where the job's token has at least 1,000. With 73 pull requests read in full it was 60
-points in 12 seconds, so a full run fits too. The second look costs 3 points for each
-repository with a success to write. An open release pull request adds 7. A merge that is
-looked at costs one REST call and about a second of git, and a new version of the text
-check up to three REST calls. The log's last line says what the plan cost.
+hour, where the job's token has at least 1,000. With 73 pull requests read in full it was
+60 points in 12 seconds, so a full run fits too. The second look costs about 3 points for
+each success to write. An open release pull request adds 7. A merge that is looked at costs
+one REST call and about a second of git, and a new version of the text check up to three
+REST calls. The log's last line says what the plan cost.
 
 ## Files
 

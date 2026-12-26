@@ -75,6 +75,13 @@ reviews:
 BEFORE_MERGE, MERGED = "2026-12-20T09:00:00Z", "2026-12-20T10:00:00Z"
 
 
+def passed_before_the_merge(p: dict[str, Any]) -> None:
+    """Makes a merged pull request of a release one that the router let through."""
+    p.update(mergedAt=MERGED, baseRefName="main")
+    p["commits"]["nodes"][0]["commit"]["status"] = {"context": {
+        "state": "SUCCESS", "createdAt": BEFORE_MERGE, "creator": {"login": ME}, "targetUrl": f"https://example.test/run#{p['number']}@main"}}
+
+
 def ago(minutes: float) -> datetime:
     return NOW - timedelta(minutes=minutes)
 
@@ -1055,9 +1062,13 @@ class Parsing(unittest.TestCase):
 
     def test_check_runs_that_name_no_time(self) -> None:
         def run(commit: str, status: str, started: datetime | None) -> Run:
-            return Run(commit, status, "", "", "", "", started, None)
+            return Run(commit, status, "", "", "", "", started, None, id=len(status))
         runs = [run(HEAD, "QUEUED", None), run(OLD, "QUEUED", None), run(HEAD, "IN_PROGRESS", NOW), run(HEAD, "COMPLETED", None)]
-        self.assertEqual((bots.unstarted(runs, HEAD), bots.unstarted(runs[1:], HEAD)), (1, 0))
+        self.assertEqual((bots.run_ids(runs, HEAD), bots.run_ids(runs, OLD), bots.run_ids(runs, MAIN)), ([6, 9, 11], [6], []))
+        suite = {"nodes": [{"checkRuns": {"nodes": [{**CR_DONE, "databaseId": 160450352504}, CR_DONE]}}]}
+        self.assertEqual([r.id for r in snapshot.parse_runs(HEAD, suite)], [160450352504, 0])
+        self.assertIn("databaseId name", snapshot.PR_FRAGMENT)
+        self.assertIn("databaseId name", router.STILL)
 
     def test_check_states(self) -> None:
         def run(status: str, conclusion: str | None) -> dict[str, Any]:
@@ -1069,35 +1080,67 @@ class Parsing(unittest.TestCase):
         self.assertEqual([(c.app, c.state) for c in snapshot.parse_checks(marks)],
                          [(None, x) for x in ("ok", "running", "running", "failed", "failed")])
 
+    def origins(self, node: dict[str, Any], history: list[dict[str, Any]] | None = None) -> list[int]:
+        """The pull requests that count, of all commits. Fails when the history is asked for without need."""
+        def asked(sha: str) -> list[dict[str, Any]]:
+            self.assertIsNotNone(history, sha)
+            return history or []
+        return [n for o in snapshot.parse_origins(node, node["headRefOid"], ME, asked) for n in o.reviewed_in]
+
     def test_where_a_releases_commits_came_from(self) -> None:
         for name in ("district-core-swift-149", "worldinmotion-396"):  # merged before there was a bot-review
             node = RELEASES[name]
-            found = snapshot.parse_origins(node, node["headRefOid"], ME)
-            self.assertEqual((len(found), [n for o in found for n in o.reviewed_in]), (node["commits"]["totalCount"], []))
+            self.assertEqual(len(snapshot.parse_origins(node, node["headRefOid"], ME, lambda sha: [])), node["commits"]["totalCount"])
+            self.assertEqual(self.origins(node), [])
         node = copy.deepcopy(RELEASES["worldinmotion-396"])
         for c in node["commits"]["nodes"]:
             for p in c["commit"]["associatedPullRequests"]["nodes"]:
-                p["commits"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "createdAt": BEFORE_MERGE, "creator": {"login": ME}}}
-                p["mergedAt"] = MERGED
+                passed_before_the_merge(p)
         # Eleven of its fifteen commits were never on a pull request of their own.
-        self.assertEqual([n for o in snapshot.parse_origins(node, node["headRefOid"], ME) for n in o.reviewed_in], [397, 399, 400, 402])
-        last = node["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]
-        for change in ({"merged": False}, {"mergeCommit": None}, {"mergeCommit": {"oid": OLD}}, {"headRefOid": OLD}, {"mergedAt": None}):
+        self.assertEqual(self.origins(node), [397, 399, 400, 402])
+        self.assertEqual(snapshot.parse_origins(node, OLD, ME, lambda sha: []), [])
+
+        def last(of: dict[str, Any]) -> dict[str, Any]:
+            return of["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]
+
+        def mark(of: dict[str, Any]) -> dict[str, Any]:
+            return last(of)["commits"]["nodes"][0]["commit"]["status"]["context"]
+        for change in ({"merged": False}, {"mergeCommit": None}, {"mergeCommit": {"oid": OLD}}, {"headRefOid": OLD}, {"mergedAt": None},
+                       {"baseRefName": "release/9"}, {"number": 403}):
             changed = copy.deepcopy(node)
-            changed["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0] = {**last, **change}
-            self.assertEqual(snapshot.parse_origins(changed, node["headRefOid"], ME)[-1].reviewed_in, [], change)
-        for creator in ({"login": "someone"}, None):  # not set by the router's account
+            last(changed).update(change)
+            self.assertEqual(self.origins(changed), [397, 399, 400], change)
+        url = "https://example.test/run#"
+        for change, counts in (({"creator": {"login": "someone"}}, False), ({"creator": None}, False), ({"createdAt": None}, False), ({"createdAt": MERGED}, True),
+                               ({"state": "PENDING"}, False), ({"targetUrl": None}, False), ({"targetUrl": "402@main"}, False), ({"targetUrl": url + "401@main"}, False),
+                               ({"targetUrl": url + "402@release/9"}, False), ({"targetUrl": url + "1402@main,402@mainly"}, False), ({"targetUrl": url + "401@main,402@main"}, True)):
             changed = copy.deepcopy(node)
-            changed["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]["commits"]["nodes"][0]["commit"]["status"]["context"]["creator"] = creator
-            self.assertEqual(snapshot.parse_origins(changed, node["headRefOid"], ME)[-1].reviewed_in, [])
-        # The status is the commit's: one from after the merge is about another pull request.
-        for made, counts in (("2026-12-20T10:00:01Z", False), (None, False), (MERGED, True)):
-            changed = copy.deepcopy(node)
-            changed["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]["commits"]["nodes"][0]["commit"]["status"]["context"]["createdAt"] = made
-            self.assertEqual(snapshot.parse_origins(changed, node["headRefOid"], ME)[-1].reviewed_in, [402] if counts else [], made)
-        self.assertEqual(snapshot.parse_origins(node, OLD, ME), [])
+            mark(changed).update(change)
+            self.assertEqual(self.origins(changed), [397, 399, 400] + [402] * counts, change)
         node["commits"]["totalCount"] = 101
-        self.assertEqual(snapshot.parse_origins(node, node["headRefOid"], ME), [])
+        self.assertEqual(self.origins(node), [])
+
+    def test_what_the_status_was_at_the_merge(self) -> None:
+        """Another pull request with the same head changes the one status they share."""
+        node = copy.deepcopy(RELEASES["worldinmotion-396"])
+        p = node["commits"]["nodes"][-1]["commit"]["associatedPullRequests"]["nodes"][0]
+        passed_before_the_merge(p)
+        p["commits"]["nodes"][0]["commit"]["status"]["context"].update(createdAt="2026-12-20T10:00:01Z", targetUrl="https://example.test/run#403@release/9")
+
+        def entry(id: int, at: str, **over: Any) -> dict[str, Any]:
+            return {"id": id, "context": "bot-review", "state": "success", "created_at": at, "creator": {"login": ME},
+                    "target_url": "https://example.test/run#402@main", **over}
+        later, good = entry(9, "2026-12-20T10:00:01Z"), entry(5, BEFORE_MERGE)
+        for history, counts in (([later, good], True), ([good, later], True), ([later], False), ([], False), ([later, entry(5, MERGED)], True),
+                                ([entry(6, "2026-12-20T09:30:00Z", state="pending"), good], False), ([entry(4, "2026-12-20T08:30:00Z", state="pending"), good], True),
+                                ([entry(6, BEFORE_MERGE, state="failure"), good], False), ([good, entry(6, BEFORE_MERGE, state="failure")], False), ([good, entry(4, BEFORE_MERGE, state="failure")], True),
+                                ([entry(6, "2026-12-20T09:30:00Z", context="test", state="failure"), good], True), ([entry(6, BEFORE_MERGE, context="test")], False), ([{**good, "creator": {"login": "someone"}}], False),
+                                ([{**good, "target_url": "https://example.test/run#401@main"}], False), ([{**good, "target_url": None}], False)):
+            self.assertEqual(self.origins(node, history), [402] * counts, history)
+
+    def test_the_names_on_a_success(self) -> None:
+        self.assertEqual(snapshot.stamp([(12, "release/9.2"), (7, "main")]), "7@main,12@release/9.2")
+        self.assertEqual(snapshot.stamp([(1, "a,2@main#x")]), "1@a%2C2%40main%23x")  # one name, whatever the branch is called
 
     def test_who_signed(self) -> None:
         commits = copy.deepcopy(PULLS["district-android-253"]["commits"])
@@ -1183,6 +1226,7 @@ class FakeApi:
         self.editors: dict[str, Any] = {}
         self.queries: list[str] = []
         self.now: dict[str, Any] = {}  # what the last look finds changed
+        self.history: dict[str, list[dict[str, Any]]] = {}  # statuses by commit
 
     def add(self, name: str, *numbers: int, queue: list[dict[str, Any]] | None = None) -> None:
         self.repos[name] = {
@@ -1218,6 +1262,8 @@ class FakeApi:
         return out
 
     def get(self, path: str) -> Any:
+        if found := re.fullmatch(r"/repos/org/app/commits/(\w{40})/statuses\?per_page=100", path):
+            return self.history.get(found[1])
         if (exact := path.split("/compare/")[-1].split("?")[0]) in self.compared:
             return self.compared[exact]
         return self.compare[re.search(r"\.\.\.(\w+)", path)[1]]  # type: ignore[index]
@@ -1393,11 +1439,11 @@ class Whole(unittest.TestCase):
         self.assertEqual(len(self.api.writes), 3)
 
     def test_a_check_run_that_waits_without_a_time(self) -> None:
-        def waiting(count: int) -> dict[str, Any]:
-            return {"nodes": [{"checkRuns": {"nodes": count * [{**CR_DONE, "status": "QUEUED", "conclusion": None, "startedAt": None, "completedAt": None}]}}]}
+        def waiting(ids: list[int]) -> dict[str, Any]:
+            return {"nodes": [{"checkRuns": {"nodes": [{**CR_DONE, "databaseId": i, "status": "QUEUED", "conclusion": None, "startedAt": None, "completedAt": None} for i in ids]}}]}
         head = next(c["commit"] for c in self.node["commits"]["nodes"] if c["commit"]["oid"] == self.head)
         for app in ("cubic", "coderabbit"):
-            for known, now, writes in ((0, 1, 1), (1, 2, 1), (1, 1, 3), (1, 0, 3)):  # one: the pending status
+            for known, now, writes in (([], [5], 1), ([5], [5, 6], 1), ([5], [6], 1), ([5], [5], 3), ([5], [], 3)):  # one: the pending status
                 head[app] = waiting(known)
                 ops = self.go()
                 self.assertTrue(ops[0]["ask"], (app, known))
@@ -1438,11 +1484,87 @@ class Whole(unittest.TestCase):
         self.node.update(self.another(253))  # a push
         self.act(ops)
         self.assertEqual(self.api.writes, [])
-        for fail in ("app253", "app"):
+
+    def test_what_cannot_be_read_again_is_pending(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+        self.node["head"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "description": "an older reason"}}
+        ops = self.go()
+        for fail in ("app253", "app", "everything"):
             self.api.fail = fail
-            self.assertEqual((self.act(ops), self.api.writes), (1, []), fail)
-        with mock.patch.object(self.api, "graphql", side_effect=ApiError("POST /graphql: HTTP 502")):
-            self.assertEqual((self.act(ops), self.api.writes), (1, []))
+            self.api.writes.clear()
+            with mock.patch.object(self.api, "graphql", side_effect=ApiError("HTTP 502")) if fail == "everything" else contextlib.nullcontext():
+                self.assertEqual(self.act(ops), 1, fail)
+            self.assertEqual([(path.split("/")[-1], body["state"], body["description"]) for _, path, body in self.api.writes],
+                             [(self.head, "pending", "Could not be read again: the next run decides")], fail)
+        self.api.fail = "app7"
+        self.queued(7)
+        self.api.add("app", 7, queue=[self.entry(1, 7, "1" * 40, f"{7:040x}")])
+        self.api.writes.clear()
+        self.assertEqual(self.act([{**ops[0], "kind": "group", "number": 7, "head": "1" * 40}]), 1)
+        self.assertEqual(self.states(), [("1" * 7, "pending")])
+
+    def test_each_success_gets_its_own_second_look(self) -> None:
+        nodes = [{**self.another(n), "reviews": {"nodes": [self.override(OWNER, commit={"oid": f"{n:040x}"})]}} for n in (7, 8)]
+        self.api.pulls.update({("app", n["number"]): n for n in nodes})
+        self.api.add("app", 7, 8)
+        ops = self.go()
+        self.assertEqual([o["status"][0] for o in ops], ["success", "success"])
+        real = self.api.post
+
+        def post(path: str, body: dict[str, Any]) -> Any:
+            nodes[1]["reviews"] = {"nodes": []}  # taken back while the first one is written
+            return real(path, body)
+        with mock.patch.object(self.api, "post", post):
+            self.assertEqual(self.act(ops), 0)
+        self.assertEqual(self.states(), [(f"{7:040x}"[:7], "success"), (f"{8:040x}"[:7], "pending")])
+
+    def test_second_looks_end_in_time_and_groups_go_first(self) -> None:
+        self.queued(7, 8)
+        self.api.add("app", 7, 8, queue=[self.entry(1, 7, "1" * 40, f"{7:040x}"), self.entry(2, 8, "2" * 40, f"{8:040x}")])
+        ops = self.go()
+        self.assertEqual([o["kind"] for o in ops], ["pull", "pull", "group", "group"])
+        clock = [NOW]
+        real = self.api.post
+
+        def post(path: str, body: dict[str, Any]) -> Any:
+            clock[0] += timedelta(seconds=50)
+            return real(path, body)
+        made = {"env": self.settings, "repos": self.names, "ops": ops, "merges": []}
+        with mock.patch.object(self.api, "post", post):
+            self.assertEqual(router.act(self.api, self.reads, made, "", self.lines.append, lambda: clock[0]), 0)
+        self.assertEqual(self.states(), [("1" * 7, "success"), ("2" * 7, "success"), (f"{7:040x}"[:7], "success")])
+        self.assertIn("1 successes wait for the next run: no time for more second looks", self.lines)
+
+    def test_a_group_is_looked_at_up_to_its_own_place(self) -> None:
+        self.queued(7, 8)
+        self.api.add("app", 7, 8, queue=[self.entry(1, 7, "1" * 40, f"{7:040x}"), self.entry(2, 8, "2" * 40, f"{8:040x}")])
+        ops = [o for o in self.go() if o["kind"] == "group"]
+        self.api.fail = "app8"
+        self.assertEqual((self.act(ops[:1]), self.states()), (0, [("1" * 7, "success")]))
+
+    def test_a_success_names_what_it_is_for(self) -> None:
+        self.node["reviews"] = {"nodes": [self.override(OWNER)]}
+
+        def link() -> str:
+            self.api.writes.clear()
+            self.act(self.go())
+            return self.api.writes[0][2]["target_url"]
+        self.assertEqual(link(), "https://example.test/run#253@main")
+        mark = {"state": "SUCCESS", "description": self.api.writes[0][2]["description"], "targetUrl": "https://example.test/older-run#253@main"}
+        head = self.node["head"]["nodes"][0]["commit"]
+        head["status"] = {"context": mark}
+        self.assertEqual([o["status"] for o in self.go()], [None])  # it says so already
+        for names in ("253@release/9", "254@main", "253@main,254@main", ""):
+            mark["targetUrl"] = f"https://example.test/older-run#{names}"
+            self.assertEqual(link(), "https://example.test/run#253@main", names)
+        del head["status"]
+        self.two_on_one_head()
+        self.assertEqual(link(), "https://example.test/run#253@main,254@main")
+        self.node["reviews"] = {"nodes": []}
+        for o in self.go():
+            self.assertFalse(o.get("for"))
+        self.act([{**self.go()[0], "for": "253@main"}])
+        self.assertEqual({b["target_url"] for _, p, b in self.api.writes if b.get("state") == "pending"}, {"https://example.test/run"})
 
     def test_another_one_with_the_same_head_since_the_plan(self) -> None:
         self.node["reviews"] = {"nodes": [self.override(OWNER)]}
@@ -1590,10 +1712,15 @@ class Whole(unittest.TestCase):
         commits = self.release()
         self.assertEqual((self.go()[0]["status"][0], self.go()[0]["ask"]["body"]), ("pending", "@coderabbitai review"))
         for c in commits:
-            origin = c["commit"]["associatedPullRequests"]["nodes"][0]
-            origin["mergedAt"] = MERGED
-            origin["commits"]["nodes"][0]["commit"]["status"] = {"context": {"state": "SUCCESS", "createdAt": BEFORE_MERGE, "creator": {"login": ME}}}
+            passed_before_the_merge(c["commit"]["associatedPullRequests"]["nodes"][0])
         self.assertEqual(self.go()[0]["status"], ["success", "Exempt: a release: each commit passed bot-review on its own pull request"])
+        origin = commits[-1]["commit"]["associatedPullRequests"]["nodes"][0]
+        origin["commits"]["nodes"][0]["commit"]["status"]["context"].update(createdAt="2026-12-21T10:00:00Z", state="PENDING")
+        self.assertEqual(self.go()[0]["status"][0], "pending")
+        self.api.history[origin["headRefOid"]] = [{"id": 1, "context": "bot-review", "state": "success", "created_at": BEFORE_MERGE, "creator": {"login": ME},
+                                                   "target_url": f"https://example.test/run#{origin['number']}@main"}]
+        self.assertEqual(self.go()[0]["status"][0], "success")
+        self.assertIn("1 REST requests", self.lines[-1])
         self.assertIn("points", self.lines[-1])
 
     def test_a_dependabot_branch_with_a_merge_of_its_own_code(self) -> None:
