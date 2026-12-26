@@ -73,7 +73,8 @@ What the bots find does not change the status: the open threads are `review-thre
 - **A pull request that cannot be read** in its turn gets `pending`, whatever it had. While
   the fault lasts, those words are written once and not in every run, and so is the reason
   for a request that failed: GitHub takes 1,000 statuses per commit and context, and a
-  success still has to fit in afterwards.
+  success still has to fit in afterwards. They are written again only when the status that
+  is there cannot be read either, so that an earlier success never stays.
 - **Two pull requests with the same head** share one status, since a status belongs to a
   commit: `success` when both pass, or else what the other one waits for. A success names
   the pull requests and base branches it is for, at the end of its link.
