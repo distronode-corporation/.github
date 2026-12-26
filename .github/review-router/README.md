@@ -70,7 +70,10 @@ What the bots find does not change the status: the open threads are `review-thre
   difference or conflict, a merge of more than two parents, and one that git gives no
   clear answer about get a review. cubic does not read a merge commit, so that review is
   another bot's.
-- **A pull request that cannot be read** in its turn gets `pending`, whatever it had.
+- **A pull request that cannot be read** in its turn gets `pending`, whatever it had. While
+  the fault lasts, those words are written once and not in every run, and so is the reason
+  for a request that failed: GitHub takes 1,000 statuses per commit and context, and a
+  success still has to fit in afterwards.
 - **Two pull requests with the same head** share one status, since a status belongs to a
   commit: `success` when both pass, or else what the other one waits for. A success names
   the pull requests and base branches it is for, at the end of its link.
