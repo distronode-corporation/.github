@@ -70,7 +70,11 @@ What the bots find does not change the status: the open threads are `review-thre
   difference or conflict, a merge of more than two parents, and one that git gives no
   clear answer about get a review. cubic does not read a merge commit, so that review is
   another bot's.
-- **A pull request that cannot be read** in its turn gets `pending`, whatever it had.
+- **A pull request that cannot be read** in its turn gets `pending`, whatever it had. While
+  the fault lasts, those words are written once and not in every run, and so is the reason
+  for a request that failed: GitHub takes 1,000 statuses per commit and context, and a
+  success still has to fit in afterwards. They are written again only when the status that
+  is there cannot be read either, so that an earlier success never stays.
 - **Two pull requests with the same head** share one status, since a status belongs to a
   commit: `success` when both pass, or else what the other one waits for. A success names
   the pull requests and base branches it is for, at the end of its link.
@@ -143,7 +147,7 @@ No verdict is ever taken from the marker.
 | | CodeRabbit | cubic | Codex |
 | --- | --- | --- | --- |
 | Its limit | One review an hour per author and repository, as measured; the wait it quotes is used when it gives one | Monthly, for the whole organization; it names the day it is back | Not quoted: asked again after 3 hours |
-| Slowest review seen | 27 minutes | 36 minutes | 2.4 minutes, of 23 |
+| Slowest review seen | 27 minutes | 36 minutes | 3.2 minutes, of 25 |
 | Given up after | 45 minutes | 45 minutes | 20 minutes |
 | Requests per commit | 8 | 3 | 3 |
 
