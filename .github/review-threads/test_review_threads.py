@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -244,6 +245,87 @@ class Events(unittest.TestCase):
         status, _, _ = go(fake, payload=pr_payload(head_repo="someone/fork"))
         self.assertEqual(status, 0)
         self.assertEqual(fake.posts, [])
+
+
+class PullRequestTarget(unittest.TestCase):
+    """`pull_request_target` runs in the base repository with a token that can write, also
+    for a fork's pull request."""
+
+    def test_it_reads_its_own_pull_request_only(self) -> None:
+        fake = Fake({1: [[thread("t1", False)]], 2: [[]]})
+        status, _, _ = go(fake, "pull_request_target")
+        self.assertEqual(status, 0)
+        self.assertNotIn("prs", fake.calls)
+        self.assertEqual([b["state"] for _, b in fake.posts], ["failure"])
+
+    def test_it_writes_a_forks_status(self) -> None:
+        for resolved, state in ((False, "failure"), (True, "success")):
+            fake = Fake({1: [[thread("t1", resolved)]]}, fork=True)
+            status, text, lines = go(fake, "pull_request_target", pr_payload(head_repo="someone/fork"))
+            self.assertEqual(status, 0)
+            path, body = fake.posts[0]
+            self.assertEqual((path, body["state"]), (f"/repos/{REPO}/statuses/{'a' * 40}", state))
+            self.assertFalse(any("read-only" in l for l in lines))
+            self.assertNotIn("next scheduled run", text)
+
+    def test_a_read_failure_writes_error_on_that_head(self) -> None:
+        for head_repo in (REPO, "someone/fork"):
+            fake = Fake({1: [[]]})
+            fake.fail_threads = True
+            status, text, _ = go(fake, "pull_request_target", pr_payload(head_repo=head_repo))
+            self.assertEqual(status, 1)
+            path, body = fake.posts[0]
+            self.assertEqual((path, body["state"]), (f"/repos/{REPO}/statuses/{'a' * 40}", "error"))
+            self.assertIn("could not read", text)
+
+    def test_a_refused_write_on_a_fork_fails(self) -> None:
+        fake = Fake({1: [[]]}, fork=True)
+        fake.fail_post = rt.ApiError("HTTP 403")
+        status, _, _ = go(fake, "pull_request_target", pr_payload(head_repo="someone/fork"))
+        self.assertEqual(status, 1)
+
+
+CALLER = Path(__file__).resolve().parents[1] / "workflows" / "review-threads-caller.yml"
+
+
+def group_of(event_name: str, payload: dict[str, Any]) -> str:
+    """The caller's concurrency group for an event, from the workflow file, with GitHub's
+    operators read as Python's."""
+    line = re.search(r"^  group: (.+)$", CALLER.read_text(encoding="utf-8"), re.MULTILINE)
+    assert line is not None
+    github = {"event": payload, "event_name": event_name, "repository": REPO}
+
+    def get(path: str) -> Any:
+        value: Any = github
+        for part in path.split(".")[1:]:
+            value = value.get(part) if isinstance(value, dict) else None
+        return value
+
+    def fill(m: re.Match[str]) -> str:
+        code = re.sub(r"\bgithub(?:\.\w+)+", lambda ref: f"get({ref.group(0)!r})", m.group(1))
+        code = code.replace("&&", " and ").replace("||", " or ")
+        known = {"get": get, "startsWith": lambda a, b: str(a or "").startswith(b)}
+        value = eval(code, {"__builtins__": {}}, known)  # noqa: S307 - this repository's own workflow file
+        return "" if value is None or value is False else str(value)
+
+    return re.sub(r"\$\{\{(.+?)\}\}", fill, line.group(1).strip())
+
+
+@unittest.skipUnless(CALLER.exists(), "a caller's run checks out this directory only")
+class CallerGroup(unittest.TestCase):
+    """A run that can write the status is replaced only by one that writes the same one."""
+
+    def pr(self, number: int, head: str) -> dict[str, Any]:
+        return {"pull_request": {"number": number, "head": {"repo": {"full_name": head}}}}
+
+    def test_a_target_run_shares_no_group_with_the_sweep_or_another_pull_request(self) -> None:
+        groups = [group_of("schedule", {}), *(group_of("pull_request_target", self.pr(n, "someone/fork")) for n in (1, 2))]
+        self.assertEqual(groups, ["review-threads-all", "review-threads-1", "review-threads-2"])
+
+    def test_a_forks_read_only_run_never_replaces_one_that_writes(self) -> None:
+        for name in sorted(rt.FORK_READ_ONLY_EVENTS):
+            self.assertEqual(group_of(name, self.pr(1, "someone/fork")), "review-threads-1-fork")
+            self.assertEqual(group_of(name, self.pr(1, REPO)), "review-threads-1")
 
 
 class Failures(unittest.TestCase):

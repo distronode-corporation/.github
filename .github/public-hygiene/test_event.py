@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -34,6 +35,12 @@ def user(login: str = "author", kind: str = "User") -> dict[str, Any]:
 
 def own_comment(cid: int, body: str) -> dict[str, Any]:
     return {"id": cid, "node_id": f"IC_{cid}", "body": body, "user": user("github-actions[bot]", "Bot"), "html_url": f"{HTML}/pull/7#issuecomment-{cid}"}
+
+
+def commit(sha: str, message: str, author: dict[str, Any] | None, email: str = "dev@example.org") -> dict[str, Any]:
+    """A pull request's commit as the API lists it: `author` is the account GitHub takes
+    the commit's author address for, or None."""
+    return {"sha": sha, "html_url": f"{HTML}/commit/{sha}", "author": author, "commit": {"message": message, "author": {"email": email}, "committer": {"email": "noreply@github.com"}}}
 
 
 class FakeApi:
@@ -261,12 +268,68 @@ class PullRequestEvents(Runner):
         self.assertIn("Finding in a review: private-path", log)
         self.assertIn("Finding in a commit message: private-reference", log)
         self.assertIn("Finding in a commit message: internal-email", log)
-        self.assertEqual(log.count("Finding in a commit message"), 2)  # the Dependabot one is skipped
+        # A commit in a person's pull request is checked whoever it names as its author.
+        self.assertEqual(log.count("Finding in a commit message"), 3)
         body = api.posts[0][1]["body"]
         self.assertIn("[A review](", body)
         self.assertIn(f"[A commit message]({HTML}/commit/a1)", body)
         self.assertIn("force-push the branch", body)
         self.assert_no_echo(api, log)
+
+    def run_commit(self, pr_login: str, association: str, commit_author: dict[str, Any] | None, pr_kind: str = "User", **parts: Any) -> tuple[int, str]:
+        """One pull request with one commit whose message names BAD_IP."""
+        issue = {"id": 1, "title": "Fix", "body": "A clean body.", "user": user(pr_login, pr_kind), "author_association": association, "html_url": f"{HTML}/pull/7"}
+        found = commit("a1", f"fix: reach {BAD_IP}", commit_author)
+        payload = pr_payload(login=pr_login, kind=pr_kind, action="synchronize")
+        payload["pull_request"]["author_association"] = association
+        return self.run_event("pull_request", payload, FakeApi(issue=issue, commits=[found], **parts))
+
+    def test_a_commit_is_held_to_its_pull_request_authors_rules(self) -> None:
+        # Whoever the commit names: someone with no access here, the author, nobody GitHub knows.
+        for author in (user("someone"), user("pat"), None):
+            status, log = self.run_commit("pat", "CONTRIBUTOR", author, permissions={"pat": "write"})
+            self.assertEqual(status, 1, author)
+            self.assertIn("Finding in a commit message: ip-address", log)
+        for author in (user("someone"), user("reporter"), user("dependabot[bot]", "Bot"), None):
+            status, _ = self.run_commit("reporter", "CONTRIBUTOR", author, permissions={"reporter": "read"})
+            self.assertEqual(status, 0, author)
+
+    def test_a_members_commit_in_an_outsiders_pull_request_is_held_to_every_rule(self) -> None:
+        status, log = self.run_commit("reporter", "CONTRIBUTOR", user("pat"), permissions={"pat": "write", "reporter": "read"})
+        self.assertEqual(status, 1)
+        self.assertIn("Finding in a commit message: ip-address", log)
+
+    def test_a_credential_in_an_outsiders_commit_is_still_found(self) -> None:
+        token = "gh" + "p_" + "".join("abcdefghij0123456789"[(i * 7) % 20] for i in range(36))
+        issue = {"id": 1, "title": "Fix", "body": "Clean.", "user": user("reporter"), "author_association": "NONE", "html_url": f"{HTML}/pull/7"}
+        api = FakeApi(issue=issue, commits=[commit("a1", f"use {token}", user("someone"))])
+        status, log = self.run_event("pull_request", pr_payload(login="reporter"), api)
+        self.assertEqual(status, 1)
+        self.assertNotIn(token, log)
+
+    def test_a_dependency_bots_commit_is_skipped_only_in_its_own_pull_request(self) -> None:
+        bot = user("dependabot[bot]", "Bot")
+        status, _ = self.run_commit("dependabot[bot]", "NONE", bot, "Bot")
+        self.assertEqual(status, 0)
+        status, log = self.run_commit("dependabot[bot]", "NONE", user("pat"), "Bot")
+        self.assertEqual(status, 1)
+        self.assertIn("Finding in a commit message: ip-address", log)
+        status, _ = self.run_commit("pat", "MEMBER", bot)
+        self.assertEqual(status, 1)
+
+    def test_an_ordinary_dependency_commit_in_a_persons_pull_request_is_clean(self) -> None:
+        message = (
+            "Bump actions/checkout from 6.0.1 to 7.0.1 in the actions group\n\n"
+            "Bumps the actions group with 1 update: [actions/checkout](https://github.com/actions/checkout).\n\n"
+            "- [Release notes](https://github.com/actions/checkout/releases)\n"
+            "- [Commits](https://github.com/actions/checkout/compare/3d3c42e5aac5ba805825da76410c181273ba90b1...v7.0.1)\n\n"
+            "---\nupdated-dependencies:\n- dependency-name: actions/checkout\n  dependency-version: 7.0.1\n"
+            "  dependency-type: direct:production\n  update-type: version-update:semver-major\n...\n\n"
+            "Signed-off-by: dependabot[bot] <support@github.com>"
+        )
+        bump = commit("a1", message, user("dependabot[bot]", "Bot"), email="49699333+dependabot[bot]@users.noreply.github.com")
+        status, log = self.run_event("pull_request", pr_payload(), FakeApi(commits=[bump]))
+        self.assertEqual(status, 0, log)
 
     def test_dependabot_text_is_skipped_unless_a_person_edited_it(self) -> None:
         api = FakeApi()
@@ -619,6 +682,92 @@ class Plumbing(Runner):
             self.run_event("pull_request", pr_payload(), FakeApi())
         self.assertNotIn("did not run", self.summary.read_text())
 
+    KEY = bytes(range(32))
+
+    def keyed(self, on: bool) -> Any:
+        """Run with a valid denylist key, or with none."""
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(event.rules, "DENYLIST_KEY", self.KEY if on else b""))
+        stack.enter_context(mock.patch.object(event.rules, "CANARY", event.rules.term_hash(event.rules.CANARY_TERM, self.KEY)))
+        return stack
+
+    def earlier_comment(self, *found: tuple[str, str, list[str]]) -> str:
+        """The comment an earlier run left: (kind, url, rule ids) for each item."""
+        return event.render_comment(
+            [(event.Source(kind, kind, url, "author", "User", ()), ids) for kind, url, ids in found], event.Target("pr", 7)
+        )
+
+    def test_a_run_without_the_key_keeps_an_earlier_internal_name_finding(self) -> None:
+        name_row = ("description", f"{HTML}/pull/7", ["internal-name"])
+        for found in ([name_row], [("comment", f"{HTML}/pull/7#issuecomment-9", ["ip-address"]), name_row]):
+            api = FakeApi(comments=[own_comment(55, self.earlier_comment(*found))])
+            with self.keyed(False):
+                status, log = self.run_event("pull_request", pr_payload(), api)
+            self.assertEqual(status, 0)
+            written = api.patches[0][1]["body"] if api.patches else api.comments[0]["body"]
+            self.assertNotIn("any more", written)
+            self.assertIn(f"| [The pull request description]({HTML}/pull/7) | `internal-name` |", written)
+            self.assertNotIn("`ip-address`", written)  # that rule did run, and the text is fixed
+            self.assertIn("earlier run", written)
+            self.assertIn("internal-name", log)
+            # The next such run has nothing to change.
+            api = FakeApi(comments=[own_comment(55, written)])
+            with self.keyed(False):
+                self.run_event("pull_request", pr_payload(), api)
+            self.assertEqual(api.posts + api.patches, [])
+            # A run with the key settles it.
+            api = FakeApi(comments=[own_comment(55, written)])
+            with self.keyed(True):
+                self.run_event("pull_request", pr_payload(), api)
+            self.assertIn("any more", api.patches[0][1]["body"])
+
+    def test_a_finding_is_kept_after_the_comment_was_edited_in_a_browser(self) -> None:
+        # A browser's text area sends CRLF line ends.
+        earlier = self.earlier_comment(("description", f"{HTML}/pull/7", ["internal-name"])).replace("\n", "\r\n")
+        api = FakeApi(comments=[own_comment(55, earlier)])
+        with self.keyed(False):
+            self.run_event("pull_request", pr_payload(), api)
+        body = api.patches[0][1]["body"]
+        self.assertIn(f"| [The pull request description]({HTML}/pull/7) | `internal-name` |", body)
+        self.assertNotIn("\r", body)
+
+    def test_a_run_without_the_key_adds_its_findings_to_the_kept_one(self) -> None:
+        earlier = self.earlier_comment(("commit message", f"{HTML}/commit/a1", ["internal-name"]), ("title", f"{HTML}/pull/7", ["internal-name"]))
+        api = FakeApi(comments=[own_comment(55, earlier)])
+        with self.keyed(False):
+            status, log = self.run_event("pull_request", pr_payload(f"at {BAD_IP}"), api)
+        self.assertEqual(status, 1)
+        body = api.patches[0][1]["body"]
+        self.assertEqual(body.count("`internal-name`"), 2 + 1)  # both rows, and the note on them
+        self.assertIn(f"| [The pull request description]({HTML}/pull/7) | `ip-address` |", body)
+        self.assertIn("force-push the branch", body)
+        self.assertIn("only GitHub Support can remove", body)
+        self.assertEqual(event.rules.rule_ids(body), [])
+        self.assert_no_echo(api, log)
+
+    def test_a_kept_finding_survives_in_a_discussion_too(self) -> None:
+        ours = gql_comment("C_9", self.earlier_comment(("comment", f"{HTML}/discussions/4#discussioncomment-1", ["internal-name"])), login="github-actions", kind="Bot")
+        api = FakeApi(discussion=discussion(comments=[ours]))
+        payload = {"action": "edited", "discussion": {"number": 4, "title": "Idea", "body": "Clean.", "user": user()}}
+        with self.keyed(False):
+            status, _ = self.run_event("discussion", payload, api)
+        self.assertEqual(status, 0)
+        self.assertNotIn("any more", "".join(m["body"] for m in api.mutations))
+
+    def test_without_the_key_other_comments_are_resolved_as_before(self) -> None:
+        for body in (self.earlier_comment(("description", f"{HTML}/pull/7", ["ip-address"])), event.render_resolved()):
+            api = FakeApi(comments=[own_comment(55, body)])
+            with self.keyed(False):
+                self.run_event("pull_request", pr_payload(), api)
+            after = api.patches[0][1]["body"] if api.patches else body
+            self.assertEqual(after, event.render_resolved())
+        # A comment by someone else that looks like ours is not read.
+        impostor = {"id": 56, "body": self.earlier_comment(("description", f"{HTML}/pull/7", ["internal-name"])), "user": user("mallory"), "author_association": "NONE", "html_url": f"{HTML}/pull/7#issuecomment-56"}
+        api = FakeApi(comments=[impostor])
+        with self.keyed(False):
+            self.run_event("pull_request", pr_payload(), api)
+        self.assertEqual(api.posts + api.patches, [])
+
     def test_unrelated_event_is_a_no_op(self) -> None:
         status, log = self.run_event("push", {"ref": "refs/heads/main"}, FakeApi())
         self.assertEqual(status, 0)
@@ -653,6 +802,57 @@ class Plumbing(Runner):
             with contextlib.redirect_stdout(out):
                 self.assertEqual(event.main(), 2)
         self.assertIn("HTTP 502", out.getvalue())
+
+
+CALLER = Path(__file__).resolve().parents[1] / "workflows" / "public-text.yml"
+
+
+def group_of(event_name: str, payload: dict[str, Any], repo: str = REPO) -> str:
+    """The caller's concurrency group for an event: the expression in the workflow file,
+    with GitHub's operators read as Python's (`&&` and `||` answer an operand in both)."""
+    line = re.search(r"^  group: (.+)$", CALLER.read_text(encoding="utf-8"), re.MULTILINE)
+    assert line is not None
+    github = {"event": payload, "event_name": event_name, "repository": repo}
+
+    def get(path: str) -> Any:
+        value: Any = github
+        for part in path.split(".")[1:]:
+            value = value.get(part) if isinstance(value, dict) else None
+        return value
+
+    def fill(m: re.Match[str]) -> str:
+        code = re.sub(r"\bgithub(?:\.\w+)+", lambda ref: f"get({ref.group(0)!r})", m.group(1))
+        code = code.replace("&&", " and ").replace("||", " or ")
+        known = {"get": get, "format": lambda text, *args: text.format(*args), "startsWith": lambda a, b: str(a or "").startswith(b)}
+        value = eval(code, {"__builtins__": {}}, known)  # noqa: S307 - this repository's own workflow file
+        return "" if value is None or value is False else str(value)
+
+    return re.sub(r"\$\{\{(.+?)\}\}", fill, line.group(1).strip())
+
+
+@unittest.skipUnless(CALLER.exists(), "a caller's run checks out this directory only")
+class CallerGroup(unittest.TestCase):
+    """Which runs of the caller queue behind each other."""
+
+    def pr(self, head: str | None) -> dict[str, Any]:
+        return {"pull_request": {"number": 7, "head": {"repo": {"full_name": head} if head else None}}}
+
+    def test_one_group_for_a_thread(self) -> None:
+        own = [group_of(name, self.pr(REPO)) for name in ("pull_request", "pull_request_review", "pull_request_review_comment")]
+        own.append(group_of("issue_comment", {"issue": {"number": 7}}))
+        self.assertEqual(set(own), {"public-hygiene-7"})
+        self.assertEqual(group_of("discussion", {"discussion": {"number": 4}}), "public-hygiene-4")
+        self.assertEqual(group_of("release", {"release": {"id": 12}}), "public-hygiene-release-12")
+
+    def test_a_forks_pull_request_runs_have_their_own_group(self) -> None:
+        for head in ("someone/app", None):  # None: the fork is gone
+            for name in ("pull_request", "pull_request_review", "pull_request_review_comment"):
+                self.assertEqual(group_of(name, self.pr(head)), "public-hygiene-7-fork", (name, head))
+
+    def test_pull_request_target_stays_in_the_threads_group(self) -> None:
+        # It runs in the base repository with the key and a token that can write, also for a fork.
+        for head in (REPO, "someone/app", None):
+            self.assertEqual(group_of("pull_request_target", self.pr(head)), "public-hygiene-7", head)
 
 
 if __name__ == "__main__":

@@ -33,9 +33,13 @@ on:
 permissions: {}
 
 # One run per thread at a time, so two runs never write the comment at once. Each run
-# reads the whole thread, so a queued run that is superseded loses nothing.
+# reads the whole thread, so a queued run that is superseded loses nothing. The runs for a
+# fork's pull request have a read-only token and no key, so they queue in a group of their
+# own, apart from the runs that keep the comment. `pull_request_target` is named in the
+# line because it is not one of them: it runs with both, also for a fork. This caller does
+# not use it; a caller that does takes the same line.
 concurrency:
-  group: public-hygiene-${{ github.event.release.id && format('release-{0}', github.event.release.id) || github.event.pull_request.number || github.event.issue.number || github.event.discussion.number }}
+  group: public-hygiene-${{ github.event.release.id && format('release-{0}', github.event.release.id) || github.event.pull_request.number || github.event.issue.number || github.event.discussion.number }}${{ startsWith(github.event_name, 'pull_request') && github.event_name != 'pull_request_target' && github.event.pull_request.head.repo.full_name != github.repository && '-fork' || '' }}
   cancel-in-progress: false
 
 jobs:

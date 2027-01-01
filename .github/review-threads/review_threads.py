@@ -7,7 +7,7 @@ Called by `.github/workflows/review-threads.yml`. It reads the event from the fi
 GITHUB_EVENT_PATH and the review threads over GraphQL with the job's GITHUB_TOKEN
 (passed as GH_TOKEN).
 
-- A pull request event (`pull_request`, `pull_request_review`,
+- A pull request event (`pull_request`, `pull_request_target`, `pull_request_review`,
   `pull_request_review_comment`): that one pull request.
 - Any other event (`schedule`, `workflow_dispatch`): every open pull request in the
   repository. GitHub has no event for a thread being resolved, so this pass is what turns
@@ -29,7 +29,8 @@ status: they log and summarize the verdict, and the next scheduled run (from thi
 repository, with a writable token) records it. Until then the required status is missing
 (which blocks a merge) or is the previous verdict. So that a new unresolved thread is never
 hidden behind an earlier green status, a fork's event run with an unresolved thread fails
-its own job.
+its own job. `pull_request_target` is the exception: it runs in the base repository with a
+token that can write, so there a fork's pull request gets its status at once.
 
 The step summary lists every unresolved thread: author, file:line, the first line of its
 first comment, and a link.
@@ -55,7 +56,9 @@ MAX_PAGES = 50
 # Seconds of work per run; the job's timeout is 5 minutes. A sweep that runs out stops
 # cleanly, and the next sweep (in a new random order) carries on.
 TIME_BUDGET = 210.0
-PR_EVENTS = {"pull_request", "pull_request_review", "pull_request_review_comment"}
+# On these events a fork's pull request runs with a read-only token.
+FORK_READ_ONLY_EVENTS = {"pull_request", "pull_request_review", "pull_request_review_comment"}
+PR_EVENTS = FORK_READ_ONLY_EVENTS | {"pull_request_target"}
 
 THREADS_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $after: String) {
@@ -382,7 +385,7 @@ def run(
             notes.append(f"#{number}: could not read the review threads ({e}).")
             sha = (pr or {}).get("head", {}).get("sha") if pr else None
             fork = bool(pr) and (pr.get("head", {}).get("repo") or {}).get("full_name") != repo
-            if sha and not fork:
+            if sha and not (fork and event_name in FORK_READ_ONLY_EVENTS):
                 try:
                     record(get, post, repo, sha, "error", "Could not read the review threads", run_url)
                 except ApiError:
@@ -392,7 +395,7 @@ def run(
         out(f"#{number} {v.sha[:12]}: {v.description}")
         for t in v.open_threads:
             out(f"  open: {t.author} {t.path}:{t.line} {t.url}")
-        if pr and v.fork:
+        if pr and v.fork and event_name in FORK_READ_ONLY_EVENTS:
             # This run cannot replace the status, so an earlier green one could stand until
             # the next sweep. A red verdict therefore fails this job, so the pull request
             # shows a red check at once; the sweep then writes the status.
