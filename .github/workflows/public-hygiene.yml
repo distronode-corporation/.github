@@ -8,6 +8,9 @@ name: Public hygiene
 #
 #   uses: distronode-corporation/.github/.github/workflows/public-hygiene.yml@<sha>
 #
+# The caller allows one run per thread at a time, with a group of its own for a fork's pull
+# request (its runs have a read-only token); public-text.yml has the line to copy.
+#
 # The rules and the code are in `.github/public-hygiene/`. Each run reads the whole
 # thread, fails when anything in it matches a rule, and keeps ONE comment on the thread
 # naming the rule ids and what they cover. The matched text is never repeated: not in the
@@ -54,9 +57,10 @@ on:
   workflow_call:
     secrets:
       # The `internal-name` rule's HMAC key (see rules.py). Optional: a run without it
-      # (a fork's pull request, Dependabot) skips that one rule and says so in the
-      # summary; every other rule still runs. Callers map it explicitly, never with
-      # `secrets: inherit`, so no other secret reaches this workflow.
+      # (a fork's pull request, Dependabot) skips that one rule, says so in the summary and
+      # keeps in the comment what an earlier run found with it; every other rule still
+      # runs. Callers map it explicitly, never with `secrets: inherit`, so no other secret
+      # reaches this workflow.
       PUBLIC_HYGIENE_DENYLIST_KEY:
         required: false
 

@@ -29,7 +29,11 @@ name: Review threads
 # summarizes the verdict, and writes nothing. The next scheduled run records the status.
 # Until then the required status is missing (which blocks a merge) or is the previous
 # verdict, so a fork's run with an unresolved thread also fails its own job, and the new
-# thread shows as a red check at once.
+# thread shows as a red check at once. A caller on `pull_request_target` has a token that
+# can write, and its run records a fork's status itself. That run reads its own pull request
+# only, so such a caller must not queue it in the sweep's concurrency group, where it would
+# replace a waiting sweep or another pull request's run: review-threads-caller.yml has the
+# line to copy.
 #
 # The scheduled pass works in a random order within a time budget, so a repository with
 # many open pull requests never starves the same ones.

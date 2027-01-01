@@ -36,6 +36,13 @@ Authors: text by Dependabot and Renovate and by the code review bots (Seer, Copi
 skipped (rules.SKIPPED_BOTS), unless a person edited it in this event. An author outside the organization (no write access, not a bot)
 is checked for credentials only (rules.scan, `outside=True`). Everyone else, every other
 bot included, is checked against every rule. A minimized (hidden) comment is skipped.
+A commit message counts as the text of whoever opened the pull request: that account
+decides which rules apply, and a Dependabot or Renovate commit is skipped only in that
+bot's own pull request. A commit by someone with write access is checked against every
+rule in an outsider's pull request too.
+
+Without a valid denylist key the `internal-name` rule cannot run. Such a run keeps the
+comment's earlier `internal-name` rows and says so; a run with the key settles them.
 """
 
 from __future__ import annotations
@@ -209,10 +216,20 @@ class Source:
     edited_by_person: bool = False
     node_id: str = ""
     hidden: bool = False
+    # The account whose rules apply, when it is not the author's own: a commit message's is
+    # the pull request author.
+    counts_as: tuple[str | None, str | None] | None = None
 
     @property
     def is_comment(self) -> bool:
         return self.kind in ("comment", "review", "review comment")
+
+    @property
+    def skipped(self) -> bool:
+        """A bot's own text, which is not checked (see the module's text on authors)."""
+        if self.edited_by_person or not rules.is_skipped_author(self.login, self.account_type, comment=self.is_comment):
+            return False
+        return self.counts_as is None or rules.is_skipped_author(*self.counts_as, comment=self.is_comment)
 
 
 @dataclass(frozen=True)
@@ -332,7 +349,7 @@ def issue_thread(api: Api, repo: str, number: int, is_pr: bool) -> tuple[list[So
             commit = c.get("commit") or {}
             texts = (commit.get("message"), (commit.get("author") or {}).get("email"), (commit.get("committer") or {}).get("email"))
             src = _source("commit message", {"user": c.get("author") or {}, "id": c.get("sha")}, texts, url=c.get("html_url"))
-            src.association = pr_association
+            src.association, src.counts_as = pr_association, _user(issue)
             sources.append(src)
     annotate(api, sources)
     return sources, comments
@@ -510,8 +527,21 @@ def _link(source: Source, target: Target) -> str:
     return label
 
 
-def _fix_notes(results: list[tuple[Source, list[str]]]) -> list[str]:
-    kinds = {s.kind for s, _ in results}
+# A row of our own comment for the one rule that needs the key: its label, then the rule.
+KEPT_ROW = re.compile(r"^\| \[?(?:A|The)(?: (?:issue|pull request|discussion))? ([a-z ]+)[^|\n]*\| `internal-name` \|[^|\n]*\|$", re.MULTILINE)
+
+
+def kept_rows(comments: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """What a run without the key has to keep: the `internal-name` rows of the comment an
+    earlier run left, as (kind, row). With the key there is nothing to keep."""
+    own = [c for c in comments if _is_own_comment(c)]
+    if not own or rules.internal_names_enabled():
+        return []
+    return [(m.group(1).strip(), m.group(0)) for m in KEPT_ROW.finditer((own[0].get("body") or "").replace("\r\n", "\n"))]
+
+
+def _fix_notes(results: list[tuple[Source, list[str]]], kept: list[tuple[str, str]]) -> list[str]:
+    kinds = {s.kind for s, _ in results} | {kind for kind, _ in kept}
     ids = {i for _, rids in results for i in rids}
     notes = [
         "To fix: edit the text to remove that detail (operator steps belong in the private tracker; here, "
@@ -528,10 +558,14 @@ def _fix_notes(results: list[tuple[Source, list[str]]]) -> list[str]:
     if "commit message" in kinds:
         notes.append("**A commit message:** rewrite the commit (amend or rebase) and force-push the branch "
                      "before merging. After the merge it stays in the history.")
+    if kept:
+        notes.append("**From an earlier run:** this run has no key for the `internal-name` rule, so those rows are "
+                     "kept as they were. They go once the text is fixed and a run with the key has read it.")
     return notes
 
 
-def render_comment(results: list[tuple[Source, list[str]]], target: Target) -> str:
+def render_comment(results: list[tuple[Source, list[str]]], target: Target, kept: list[tuple[str, str]] | None = None) -> str:
+    kept = kept or []
     lines = [
         MARKER,
         "### Public hygiene check",
@@ -545,8 +579,9 @@ def render_comment(results: list[tuple[Source, list[str]]], target: Target) -> s
     for source, ids in results:
         for rule_id in ids:
             lines.append(f"| {_link(source, target)} | `{rule_id}` | {rules.RULES_BY_ID[rule_id].description} |")
+    lines += [row for _, row in kept]
     lines.append("")
-    for note in _fix_notes(results):
+    for note in _fix_notes(results, kept):
         lines += [note, ""]
     return "\n".join(lines).rstrip()
 
@@ -672,16 +707,19 @@ def run(env: dict[str, str], api: Api | None = None) -> int:
             problems.append(f"Stopped early: {e}.")
             thread_read = False
             break
-        if source.hidden:
-            continue
-        if rules.is_skipped_author(source.login, source.account_type, comment=source.is_comment) and not source.edited_by_person:
+        if source.hidden or source.skipped:
             continue
         scanned += 1
         if any(rules.was_truncated(t) for t in source.texts):
             # Fail closed: the rest of the text was never checked.
             problems.append(f"A {source.kind} is longer than {rules.MAX_SCAN_CHARS} characters after normalization; only the start was checked.")
             incomplete = True
-        outside = gate.outside(source.login, source.association, source.account_type)
+        login, account_type = source.counts_as or (source.login, source.account_type)
+        outside = gate.outside(login, source.association, account_type)
+        if outside and source.counts_as and source.login and source.account_type != "Bot":
+            # Someone with write access can push to an outsider's branch: their commit is
+            # held to every rule. Who wrote the commit only ever adds rules.
+            outside = gate.outside(source.login, source.association, source.account_type)
         ids = rules.rule_ids(*source.texts, outside=outside)
         if ids:
             results.append((source, ids))
@@ -689,6 +727,9 @@ def run(env: dict[str, str], api: Api | None = None) -> int:
     if not rules.internal_names_enabled():
         # Neutral on purpose: forks and Dependabot runs get no secrets.
         problems.append("The internal-name rule did not run (no valid denylist key in this run); every other rule did.")
+    kept = kept_rows(comments)
+    if kept:
+        problems.append("An earlier run's internal-name finding stays in the comment until a run with the key has read the thread.")
     print(f"Checked {scanned} text(s) in {NOUN[target.kind]} {target.number if target.kind != 'release' else ''}".rstrip() + ".")
     for p in problems:
         print(f"::warning::{p}")
@@ -698,7 +739,7 @@ def run(env: dict[str, str], api: Api | None = None) -> int:
 
     if thread_read and target.kind != "release":
         try:
-            body = render_comment(results, target) if results else None
+            body = render_comment(results, target, kept) if results or kept else None
             if target.kind == "discussion":
                 outcome = upsert_discussion_comment(api, discussion_id, comments, body)
             else:
